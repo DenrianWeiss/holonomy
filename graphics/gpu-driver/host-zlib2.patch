@@ -1,0 +1,101 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -155,6 +155,8 @@
+    char *debug_name;
+    bool zlib_readback;
+    unsigned zlib_transfers;
++   bool zlib_upload;
++   unsigned zlib_uploads;
+ 
+    unsigned protocol_version;
+    unsigned capset_id;
+@@ -774,8 +776,11 @@
+ 
+    ctx->debug_name = vtestname;
+    const char *enabled = getenv("FL_VTEST_ZLIB");
+-   ctx->zlib_readback = enabled && !strcmp(enabled, "1") &&
+-                        !strcmp(vtestname, "fl-rs-zlib-v0");
++   bool duplex = enabled && !strcmp(enabled, "2");
++   ctx->zlib_upload = duplex && !strcmp(vtestname, "fl-rs-zlib2-v0");
++   ctx->zlib_readback = ctx->zlib_upload ||
++      ((duplex || (enabled && !strcmp(enabled, "1"))) && !strcmp(vtestname, "fl-rs-zlib-v0"));
++   ctx->zlib_uploads = 0;
+    ctx->zlib_transfers = 0;
+ 
+    list_addtail(&ctx->head, &renderer.active_contexts);
+@@ -1669,6 +1674,39 @@
+    return ret;
+ }
+ 
++/* A v0 PUT keeps its uncompressed transfer descriptor. Only the bytes
++ * following that descriptor change, with no dword padding and no reply. */
++static int vtest_zlib_put(struct vtest_context *ctx, void *data, uint32_t size)
++{
++   uint8_t prefix[4];
++   if (ctx->input->read(ctx->input, prefix, 4) != 4)
++      return -EIO;
++   uint32_t n = prefix[0] | ((uint32_t)prefix[1] << 8) |
++                ((uint32_t)prefix[2] << 16) | ((uint32_t)prefix[3] << 24);
++   if (n >= size)
++      return -EINVAL;
++   if (!n) {
++      if (ctx->input->read(ctx->input, data, (int)size) != (int)size)
++         return -EIO;
++   } else {
++      uint8_t *packet = malloc(n);
++      if (!packet)
++         return -ENOMEM;
++      int read_bytes = ctx->input->read(ctx->input, packet, (int)n);
++      uLongf output = size;
++      uLong input = n;
++      int status = read_bytes == (int)n ?
++         uncompress2(data, &output, packet, &input) : Z_BUF_ERROR;
++      free(packet);
++      if (status != Z_OK || output != size || input != n)
++         return -EINVAL;
++   }
++   if (++ctx->zlib_uploads <= 4)
++      fprintf(stderr, "FL_VTEST_PUT n=%u bytes=%u compressed=%u\n",
++              ctx->zlib_uploads, size, n);
++   return (int)size;
++}
++
+ static int vtest_transfer_put_internal(struct vtest_context *ctx,
+                                        struct vtest_transfer_args *args,
+                                        uint32_t data_size,
+@@ -1691,9 +1729,12 @@
+          return -ENOMEM;
+       }
+ 
+-      ret = ctx->input->read(ctx->input, data_iov.iov_base, data_iov.iov_len);
+-      if (ret < 0) {
+-         return ret;
++      ret = !ctx->protocol_version && ctx->zlib_upload
++            ? vtest_zlib_put(ctx, data_iov.iov_base, data_size)
++            : ctx->input->read(ctx->input, data_iov.iov_base, data_iov.iov_len);
++      if (ret < 0 || (uint32_t)ret != data_size) {
++         free(data_iov.iov_base);
++         return ret < 0 ? ret : -EIO;
+       }
+    }
+ 
+@@ -1761,6 +1802,9 @@
+       return ret;
+    }
+ 
++   if (!ctx->protocol_version && ctx->zlib_upload &&
++       (data_size > INT_MAX || length_dw != VCMD_TRANSFER_HDR_SIZE + (data_size + 3u) / 4u))
++      return -EINVAL;
+    return vtest_transfer_put_internal(ctx, &args, data_size, true);
+ }
+ 
+@@ -1776,6 +1820,9 @@
+       return ret;
+    }
+ 
++   if (!ctx->protocol_version && ctx->zlib_upload &&
++       (data_size > INT_MAX || length_dw != VCMD_TRANSFER_HDR_SIZE + (data_size + 3u) / 4u))
++      return -EINVAL;
+    return vtest_transfer_put_internal(ctx, &args, data_size, false);
+ }
+ 

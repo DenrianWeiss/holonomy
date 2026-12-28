@@ -1,0 +1,355 @@
+--- a/fs/code_sign/verify_cert_chain.c
++++ b/fs/code_sign/verify_cert_chain.c
+@@ -121,19 +121,16 @@
+ 	return source;
+ }
+ 
+-void code_sign_verify_certchain(const void *raw_pkcs7, size_t pkcs7_len,
++/*
++ * The caller owns @pkcs7 and keeps the raw DER buffer alive for the whole
++ * call.  fs-verity parses once so this policy check and signature verification
++ * can share the same message.
++ */
++void code_sign_verify_certchain_message(struct pkcs7_message *pkcs7,
+ 	struct fsverity_info *vi, int *ret)
+ {
+-	struct pkcs7_message *pkcs7;
+ 	struct pkcs7_signed_info *sinfo;
+ 
+-	pkcs7 = pkcs7_parse_message(raw_pkcs7, pkcs7_len);
+-	if (IS_ERR(pkcs7)) {
+-		code_sign_log_error("parse pkcs7 message failed");
+-		*ret = PTR_ERR(pkcs7);
+-		return;
+-	}
+-
+ 	if (!pkcs7->signed_infos) {
+ 		code_sign_log_error("signed info not found in pkcs7");
+ 		goto untrusted;
+@@ -221,5 +218,22 @@
+ 	code_sign_log_error("cert subject and issuer verify failed");
+ 	*ret = -EKEYREJECTED;
+ exit:
++	return;
++}
++
++/* ELF validation has no fs-verity caller to provide a parsed message. */
++void code_sign_verify_certchain(const void *raw_pkcs7, size_t pkcs7_len,
++	struct fsverity_info *vi, int *ret)
++{
++	struct pkcs7_message *pkcs7;
++
++	pkcs7 = pkcs7_parse_message(raw_pkcs7, pkcs7_len);
++	if (IS_ERR(pkcs7)) {
++		code_sign_log_error("parse pkcs7 message failed");
++		*ret = PTR_ERR(pkcs7);
++		return;
++	}
++
++	code_sign_verify_certchain_message(pkcs7, vi, ret);
+ 	pkcs7_free_message(pkcs7);
+ }
+--- a/fs/code_sign/verify_cert_chain.h
++++ b/fs/code_sign/verify_cert_chain.h
+@@ -12,6 +12,8 @@
+ /*
+  * verify_cert_chain.c
+  */
++void code_sign_verify_certchain_message(struct pkcs7_message *pkcs7,
++	struct fsverity_info *vi, int *ret);
+ void code_sign_verify_certchain(const void *raw_pkcs7, size_t pkcs7_len,
+ 	struct fsverity_info *vi, int *ret);
+ 
+--- a/fs/code_sign/code_sign_misc.c
++++ b/fs/code_sign/code_sign_misc.c
+@@ -28,7 +28,8 @@
+ 
+ static void code_sign_register_hck_hooks(void)
+ {
+-	REGISTER_HCK_LITE_HOOK(code_sign_verify_certchain_lhck, code_sign_verify_certchain);
++	REGISTER_HCK_LITE_HOOK(code_sign_verify_certchain_lhck,
++		code_sign_verify_certchain_message);
+ 	REGISTER_HCK_LITE_HOOK(code_sign_check_descriptor_lhck, code_sign_check_descriptor);
+ 	REGISTER_HCK_LITE_HOOK(code_sign_before_measurement_lhck, code_sign_before_measurement);
+ 	REGISTER_HCK_LITE_HOOK(code_sign_after_measurement_lhck, code_sign_after_measurement);
+--- a/fs/code_sign/code_sign_log.h
++++ b/fs/code_sign/code_sign_log.h
+@@ -15,7 +15,7 @@
+ #define code_sign_log_debug(fmt, args...) pr_debug("[%s/%s]%s: " fmt "\n", \
+ 	CODE_SIGN_DEBUG_TAG, CODE_SIGN_TAG, __func__, ##args)
+ 
+-#define code_sign_log_info(fmt, args...) pr_info("[%s/%s]%s: " fmt "\n", \
++#define code_sign_log_info(fmt, args...) pr_debug("[%s/%s]%s: " fmt "\n", \
+ 	CODE_SIGN_INFO_TAG, CODE_SIGN_TAG, __func__, ##args)
+ 
+ #define code_sign_log_error(fmt, args...) pr_err("[%s/%s]%s: " fmt "\n", \
+--- a/fs/code_sign/code_sign_ioctl.c
++++ b/fs/code_sign/code_sign_ioctl.c
+@@ -38,12 +38,10 @@
+ 			} else if (result > 0) {
+ 				cur_node = &((*cur_node)->rb_right);
+ 			} else {
+-				code_sign_log_info("cert found");
+ 				return cur_cert;
+ 			}
+ 		}
+ 	}
+-	code_sign_log_error("cert not found");
+ 	return NULL;
+ }
+ 
+@@ -122,7 +120,6 @@
+ 				new = &((*new)->rb_right);
+ 			} else {
+ 				this->cnt++;
+-				code_sign_log_info("cert already exist in trust sources");
+ 				goto out;
+ 			}
+ 		}
+@@ -133,8 +130,6 @@
+ 	rb_link_node(&cert->node, parent, new);
+ 	rb_insert_color(&cert->node, root);
+ 
+-	code_sign_log_info("add trusted cert: subject = '%s', issuer = '%s', max_path_depth = %d",
+-		cert->subject, cert->issuer, cert->max_path_depth);
+ out:
+ 	spin_unlock(&cert_chain_tree_lock);
+ 	return 0;
+@@ -157,15 +152,14 @@
+ 		if (matched_cert->cnt > 0)
+ 			goto out;
+ 		rb_erase(&matched_cert->node, root);
+-		code_sign_log_info("remove trusted cert: subject = '%s', issuer = '%s', max_path_depth = %d",
+-			cert->subject, cert->issuer, cert->max_path_depth);
+ 		goto out;
+ 	}
+ 
+-	code_sign_log_error("can not remove cert type %x", cert->path_type);
+ 	ret = -EKEYREJECTED;
+ out:
+ 	spin_unlock(&cert_chain_tree_lock);
++	if (ret == -EKEYREJECTED)
++		code_sign_log_error("can not remove cert type %x", cert->path_type);
+ 	return ret;
+ }
+ 
+--- a/fs/verity/signature.c
++++ b/fs/verity/signature.c
+@@ -20,6 +20,7 @@
+ #include <linux/slab.h>
+ #include <linux/verification.h>
+ #include <linux/hck/lite_hck_code_sign.h>
++#include <crypto/pkcs7.h>
+ 
+ /*
+  * /proc/sys/fs/verity/require_signatures
+@@ -58,12 +59,11 @@
+ #endif
+ 
+ static inline int fsverity_verify_certchain(struct fsverity_info *vi,
+-	const void *raw_pkcs7, size_t pkcs7_len)
++	struct pkcs7_message *pkcs7)
+ {
+ 	int ret = 0;
+ 
+-	CALL_HCK_LITE_HOOK(code_sign_verify_certchain_lhck,
+-		raw_pkcs7, pkcs7_len, vi, &ret);
++	CALL_HCK_LITE_HOOK(code_sign_verify_certchain_lhck, pkcs7, vi, &ret);
+ 	if (ret > 0) {
+ 		fsverity_set_cert_type(vi, ret);
+ 		ret = 0;
+@@ -89,6 +89,7 @@
+ 	const struct inode *inode = vi->inode;
+ 	const struct fsverity_hash_alg *hash_alg = vi->tree_params.hash_alg;
+ 	struct fsverity_formatted_digest *d;
++	struct pkcs7_message *pkcs7;
+ 	int err;
+ 
+ 	if (sig_size == 0) {
+@@ -124,17 +125,36 @@
+ 	d->digest_size = cpu_to_le16(hash_alg->digest_size);
+ 	memcpy(d->digest, vi->file_digest, hash_alg->digest_size);
+ 
+-	err = fsverity_verify_certchain(vi, signature, sig_size);
++	/*
++	 * The certificate policy hook and the cryptographic verifier both need
++	 * the decoded certificates and SignedInfo.  Parse the DER once and retain
++	 * sole ownership here until both have completed.  The detached digest is
++	 * kept alive for the same span because pkcs7_verify() references it.
++	 */
++	pkcs7 = pkcs7_parse_message(signature, sig_size);
++	if (IS_ERR(pkcs7)) {
++		err = PTR_ERR(pkcs7);
++		goto out_free_digest;
++	}
++
++	err = fsverity_verify_certchain(vi, pkcs7);
+ 	if (err) {
+ 		fsverity_err(inode, "verify cert chain failed, err = %d", err);
+-		return err;
++		goto out_free_pkcs7;
+ 	}
+ 	pr_debug("verify cert chain success\n");
+ 
+-	err = verify_pkcs7_signature(d, sizeof(*d) + hash_alg->digest_size,
+-				     signature, sig_size, fsverity_keyring,
+-				     VERIFYING_UNSPECIFIED_SIGNATURE,
+-				     NULL, NULL);
++	/* Same verification pipeline as verify_pkcs7_signature(), without its
++	 * redundant parse: detached data, content/signature/chain verification,
++	 * revocation check, trust validation and optional content callback. */
++	err = verify_pkcs7_message_sig(d, sizeof(*d) + hash_alg->digest_size,
++				       pkcs7, fsverity_keyring,
++				       VERIFYING_UNSPECIFIED_SIGNATURE,
++				       NULL, NULL);
++
++out_free_pkcs7:
++	pkcs7_free_message(pkcs7);
++out_free_digest:
+ 	kfree(d);
+ 
+ 	if (err) {
+--- a/include/linux/hck/lite_hck_code_sign.h
++++ b/include/linux/hck/lite_hck_code_sign.h
+@@ -9,6 +9,8 @@
+ #include <linux/xpm_types.h>
+ #include <linux/hck/lite_vendor_hooks.h>
+ 
++struct pkcs7_message;
++
+ #ifndef CONFIG_HCK
+ 
+ #define CALL_HCK_LITE_HOOK(name, args...)
+@@ -18,9 +20,8 @@
+ #else
+ 
+ DECLARE_HCK_LITE_HOOK(code_sign_verify_certchain_lhck,
+-	TP_PROTO(const void *raw_pkcs7, size_t pkcs7_len, struct fsverity_info *vi,
+-	int *ret),
+-	TP_ARGS(raw_pkcs7, pkcs7_len, vi, ret));
++	TP_PROTO(struct pkcs7_message *pkcs7, struct fsverity_info *vi, int *ret),
++	TP_ARGS(pkcs7, vi, ret));
+ 
+ DECLARE_HCK_LITE_HOOK(code_sign_check_descriptor_lhck,
+ 	TP_PROTO(const struct inode *inode, const void *desc, int *ret),
+--- a/fs/verity/enable.c
++++ b/fs/verity/enable.c
+@@ -10,6 +10,7 @@
+ #include <crypto/hash.h>
+ #include <linux/mount.h>
+ #include <linux/sched/signal.h>
++#include <linux/slab.h>
+ #include <linux/uaccess.h>
+ 
+ struct block_buffer {
+@@ -106,6 +107,8 @@
+ 	struct block_buffer _buffers[1 + FS_VERITY_MAX_LEVELS + 1] = {};
+ 	struct block_buffer *buffers = &_buffers[1];
+ 	unsigned long level_offset[FS_VERITY_MAX_LEVELS];
++	size_t chunk_size;
++	u8 *chunk_buf;
+ 	int level;
+ 	u64 offset;
+ 	int err;
+@@ -121,7 +124,15 @@
+ 	 * Buffers 0 <= level < num_levels are for the actual tree levels.
+ 	 * Buffer 'num_levels' is for the root hash.
+ 	 */
+-	for (level = -1; level < num_levels; level++) {
++	/* Keep up to 64 blocks per read. Round after capping so the final
++	 * block can be zero-padded in place, without a second data buffer.
++	 * The nonempty-file check above guarantees at least one block. */
++	chunk_size = round_up(min_t(size_t, data_size, 64 * params->block_size),
++			      params->block_size);
++	chunk_buf = kvmalloc(chunk_size, GFP_KERNEL);
++	if (!chunk_buf)
++		return -ENOMEM;
++	for (level = 0; level < num_levels; level++) {
+ 		buffers[level].data = kzalloc(params->block_size, GFP_KERNEL);
+ 		if (!buffers[level].data) {
+ 			err = -ENOMEM;
+@@ -135,45 +146,47 @@
+ 	memcpy(level_offset, params->level_start, sizeof(level_offset));
+ 
+ 	/* Hash each data block, also hashing the tree blocks as they fill up */
+-	for (offset = 0; offset < data_size; offset += params->block_size) {
+-		ssize_t bytes_read;
++	for (offset = 0; offset < data_size; offset += chunk_size) {
++		size_t chunk_bytes = min_t(u64, chunk_size, data_size - offset);
++		size_t chunk_off;
+ 		loff_t pos = offset;
+-
+-		buffers[-1].filled = min_t(u64, params->block_size,
+-					   data_size - offset);
+-		bytes_read = __kernel_read(filp, buffers[-1].data,
+-					   buffers[-1].filled, &pos);
++		ssize_t bytes_read = __kernel_read(filp, chunk_buf, chunk_bytes, &pos);
++
+ 		if (bytes_read < 0) {
+ 			err = bytes_read;
+ 			fsverity_err(inode, "Error %d reading file data", err);
+ 			goto out;
+ 		}
+-		if (bytes_read != buffers[-1].filled) {
++		if ((size_t)bytes_read != chunk_bytes) {
+ 			err = -EINVAL;
+ 			fsverity_err(inode, "Short read of file data");
+ 			goto out;
+ 		}
+-		err = hash_one_block(inode, params, &buffers[-1]);
+-		if (err)
+-			goto out;
+-		for (level = 0; level < num_levels; level++) {
+-			if (buffers[level].filled + params->digest_size <=
+-			    params->block_size) {
+-				/* Next block at @level isn't full yet */
+-				break;
+-			}
+-			/* Next block at @level is full */
+-
+-			err = hash_one_block(inode, params, &buffers[level]);
++		for (chunk_off = 0; chunk_off < chunk_bytes; chunk_off += params->block_size) {
++			buffers[-1].filled = min_t(size_t, params->block_size,
++						   chunk_bytes - chunk_off);
++			buffers[-1].data = chunk_buf + chunk_off;
++			err = hash_one_block(inode, params, &buffers[-1]);
+ 			if (err)
+ 				goto out;
+-			err = write_merkle_tree_block(inode,
+-						      buffers[level].data,
+-						      level_offset[level],
+-						      params);
+-			if (err)
+-				goto out;
+-			level_offset[level]++;
++			for (level = 0; level < num_levels; level++) {
++				if (buffers[level].filled + params->digest_size <=
++				    params->block_size) {
++					/* Next block at @level isn't full yet */
++					break;
++				}
++				/* Next block at @level is full */
++				err = hash_one_block(inode, params, &buffers[level]);
++				if (err)
++					goto out;
++				err = write_merkle_tree_block(inode,
++							      buffers[level].data,
++							      level_offset[level],
++							      params);
++				if (err)
++					goto out;
++				level_offset[level]++;
++			}
+ 		}
+ 		if (fatal_signal_pending(current)) {
+ 			err = -EINTR;
+@@ -202,7 +215,8 @@
+ 	}
+ 	err = 0;
+ out:
+-	for (level = -1; level < num_levels; level++)
++	kvfree(chunk_buf);
++	for (level = 0; level < num_levels; level++)
+ 		kfree(buffers[level].data);
+ 	return err;
+ }

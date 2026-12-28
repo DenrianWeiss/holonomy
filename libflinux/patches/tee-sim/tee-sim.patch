@@ -1,0 +1,31 @@
+diff --git a/vendor/teek_client_type.h b/vendor/teek_client_type.h
+index e817602..c6d897d 100644
+--- a/vendor/teek_client_type.h
++++ b/vendor/teek_client_type.h
+@@ -14,7 +14,7 @@
+ #ifndef TEE_CLIENT_TYPE_H
+ #define TEE_CLIENT_TYPE_H
+ 
+-#include <linux/list.h>
++struct fl_tee_list { struct fl_tee_list *next, *prev; };
+ #include "teek_client_constants.h"
+ 
+ #ifndef NULL
+@@ -31,7 +31,7 @@ struct teec_uuid {
+ struct teec_context {
+ 	void *dev;
+ 	uint8_t *ta_path;
+-	struct list_head shrd_mem_list;
++	struct fl_tee_list shrd_mem_list;
+ };
+ 
+ struct teec_session {
+@@ -47,7 +47,7 @@ struct teec_sharedmemory {
+ 	uint32_t flags;
+ 	uint32_t ops_cnt;
+ 	bool is_allocated;
+-	struct list_head head;
++	struct fl_tee_list head;
+ 	struct teec_context *context;
+ };
+ 

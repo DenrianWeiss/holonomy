@@ -1,0 +1,61 @@
+diff --git a/src/vrend/vrend_winsys.c b/src/vrend/vrend_winsys.c
+index d4c9b9e..1b26379 100644
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -76,6 +76,13 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+       }
+ 
+       use_context = CONTEXT_EGL;
++#elif defined(ENABLE_METAL) && defined(HAVE_EPOXY_EGL_H)
++      (void)preferred_fd;
++      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, flags & VIRGL_RENDERER_USE_SURFACELESS,
++                           flags & VIRGL_RENDERER_USE_GLES);
++      if (!egl)
++         return -1;
++      use_context = CONTEXT_EGL;
+ #else
+       (void)preferred_fd;
+       virgl_error("EGL is not supported on this platform\n");
+@@ -98,15 +105,17 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+ 
+ void vrend_winsys_cleanup(void)
+ {
+-#ifdef ENABLE_GBM
++#ifdef HAVE_EPOXY_EGL_H
+    if (use_context == CONTEXT_EGL) {
+       virgl_egl_destroy(egl);
+       egl = NULL;
+       use_context = CONTEXT_NONE;
++#ifdef ENABLE_GBM
+       if (gbm) {
+          virgl_gbm_fini(gbm);
+          gbm = NULL;
+       }
++#endif
+    } else if (use_context == CONTEXT_EGL_EXTERNAL) {
+       free(egl);
+       egl = NULL;
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index 184a5ee..2c681b6 100644
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -357,6 +357,19 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+    if (has_egl_base) {
+       if (!has_bit(egl->extension_bits, EGL_EXT_PLATFORM_BASE))
+          goto fail;
++#if defined(ENABLE_METAL) && defined(EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE)
++      if (surfaceless && gles && getenv("VIRGL_ANGLE_METAL")) {
++         static const EGLint metal[] = {
++            EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE, EGL_NONE
++         };
++         if (!virgl_egl_has_extension_in_string(client_extensions, "EGL_ANGLE_platform_angle_metal"))
++            goto fail;
++         egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE,
++                                                             (void *)EGL_DEFAULT_DISPLAY, metal);
++         if (!egl->egl_display)
++            goto fail;
++      } else
++#endif
+       if (surfaceless) {
+          egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                                              (void *)EGL_DEFAULT_DISPLAY, NULL);

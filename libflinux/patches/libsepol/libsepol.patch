@@ -1,0 +1,392 @@
+diff --git a/include/sepol/policydb/avtab.h b/include/sepol/policydb/avtab.h
+index 6e154cf..9d5eeff 100644
+--- a/include/sepol/policydb/avtab.h
++++ b/include/sepol/policydb/avtab.h
+@@ -103,8 +103,16 @@ typedef struct avtab {
+ 	uint32_t nel;		/* number of elements */
+ 	uint32_t nslot;         /* number of hash slots */
+ 	uint32_t mask;          /* mask to compute hash func */
++	struct fl_avruntime *runtime;
++	unsigned int runtime_reader, frozen;
+ } avtab_t;
+ 
++struct sepol_av_decision;
++enum { FL_AVTAB_RUNTIME = 1, FL_AVTAB_APPSPAWN = 2 };
++extern size_t fl_avtab_mapped_bytes(const avtab_t *);
++extern uint32_t fl_avtab_freeze(avtab_t *);
++extern void fl_avtab_compute(avtab_t *, avtab_key_t *, struct sepol_av_decision *);
++
+ extern int avtab_init(avtab_t *);
+ extern int avtab_alloc(avtab_t *, uint32_t);
+ extern int avtab_insert(avtab_t * h, avtab_key_t * k, avtab_datum_t * d);
+diff --git b/src/avtab-runtime.inc b/src/avtab-runtime.inc
+new file mode 100644
+index 0000000..9b01fc7
+--- /dev/null
++++ b/src/avtab-runtime.inc
+@@ -0,0 +1,169 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The Zircon runtime owns one immutable, private policy per process. The
++ * normal reader, duplicate checks, validation and SID initialization need
++ * a complete linked table. Put unconditional AV nodes in a single scratch
++ * allocation during those steps. Once validated, the read-only security
++ * server can use 12-byte rows, in the original bucket order. Type changes,
++ * xperms and conditional tables keep their native representation. Tooling
++ * that edits, enumerates or serializes policy must not opt in.
++ */
++struct fl_avrow {
++	avtab_key_t key;
++	uint32_t data;
++};
++
++struct fl_avruntime {
++	avtab_ptr_t scratch;
++	size_t mapped_bytes;
++	uint32_t used, capacity;
++	uint32_t *offsets;
++	struct fl_avrow *rows;
++};
++
++#if defined(__Fuchsia__) || defined(FL_POLICY_ZIRCON_TEST)
++#include <zircon/limits.h>
++#include <zircon/process.h>
++#include <zircon/syscalls.h>
++
++/* The child reads every unconditional rule once. Commit this temporary
++ * workspace in bulk so inserting those nodes does not fault per page
++ * while the restoring thread is simultaneously mapping the guest. */
++static void fl_avtab_map_scratch(struct fl_avruntime *r, uint32_t count)
++{
++	const size_t limit = 16u << 20;
++	if (!count || count > limit / sizeof(*r->scratch))
++		return;
++	size_t bytes = (count * sizeof(*r->scratch) + ZX_PAGE_MASK) & ~ZX_PAGE_MASK;
++	zx_handle_t vmo;
++	if (zx_vmo_create(bytes, 0, &vmo))
++		return;
++	uintptr_t address;
++	if (!zx_vmo_op_range(vmo, ZX_VMO_OP_COMMIT, 0, bytes, NULL, 0) &&
++	    !zx_vmar_map(zx_vmar_root_self(), ZX_VM_PERM_READ | ZX_VM_PERM_WRITE |
++			 ZX_VM_MAP_RANGE, 0, vmo, 0, bytes, &address)) {
++		r->scratch = (avtab_ptr_t)address;
++		r->mapped_bytes = bytes;
++	}
++	zx_handle_close(vmo);
++}
++#endif
++
++size_t fl_avtab_mapped_bytes(const avtab_t *h)
++{
++	return h->runtime ? h->runtime->mapped_bytes : 0;
++}
++
++static void fl_avtab_free_scratch(struct fl_avruntime *r)
++{
++#if defined(__Fuchsia__) || defined(FL_POLICY_ZIRCON_TEST)
++	if (r->mapped_bytes) {
++		zx_vmar_unmap(zx_vmar_root_self(), (uintptr_t)r->scratch, r->mapped_bytes);
++		r->mapped_bytes = 0;
++	} else
++#endif
++		free(r->scratch);
++	r->scratch = NULL;
++}
++
++static void fl_avtab_reserve(avtab_t *h, uint32_t count, unsigned reader)
++{
++	struct fl_avruntime *r = calloc(1, sizeof(*r));
++	if (!r)
++		return;
++#if defined(__Fuchsia__) || defined(FL_POLICY_ZIRCON_TEST)
++	if (reader == FL_AVTAB_APPSPAWN)
++		fl_avtab_map_scratch(r, count);
++#else
++	(void)reader;
++#endif
++	if (!r->scratch)
++		r->scratch = calloc(count, sizeof(*r->scratch));
++	if (!r->scratch) {
++		free(r);
++		return;
++	}
++	r->capacity = count;
++	h->runtime = r;
++}
++
++static int fl_avtab_vector(uint16_t kind)
++{
++	return kind == AVTAB_ALLOWED || kind == AVTAB_AUDITALLOW ||
++		kind == AVTAB_AUDITDENY;
++}
++
++static int fl_avtab_pooled(const struct fl_avruntime *r, avtab_ptr_t p)
++{
++	return r && r->scratch &&
++		(uintptr_t)p - (uintptr_t)r->scratch < r->used * sizeof(*p);
++}
++
++static void fl_avtab_release(struct fl_avruntime *r)
++{
++	if (r) {
++		fl_avtab_free_scratch(r);
++		free(r->offsets);
++		free(r->rows);
++		free(r);
++	}
++}
++
++uint32_t fl_avtab_freeze(avtab_t *h)
++{
++	struct fl_avruntime *r = h->runtime;
++	uint32_t i, pos = 0;
++	if (!r || !r->scratch || !r->used)
++		return 0;
++	/* Never split a lookup across packed and linked AV rows. A fallback
++	 * leaves the original, fully validated table in service. */
++	for (i = 0; i < h->nslot; ++i)
++		for (avtab_ptr_t n = h->htable[i]; n; n = n->next)
++			if ((n->key.specified & AVTAB_AV) && !fl_avtab_pooled(r, n))
++				return 0;
++	uint32_t *offsets = calloc((size_t)h->nslot + 1, sizeof(*offsets));
++	struct fl_avrow *rows = calloc(r->used, sizeof(*rows));
++	if (!offsets || !rows) {
++		free(offsets);
++		free(rows);
++		return 0;
++	}
++	for (i = 0; i < h->nslot; ++i) {
++		offsets[i] = pos;
++		avtab_ptr_t *link = &h->htable[i];
++		while (*link) {
++			avtab_ptr_t n = *link;
++			if (fl_avtab_pooled(r, n)) {
++				rows[pos++] = (struct fl_avrow){ n->key, n->datum.data };
++				*link = n->next;
++			} else {
++				link = &n->next;
++			}
++		}
++	}
++	offsets[h->nslot] = pos;
++	r->rows = rows;
++	r->offsets = offsets;
++	fl_avtab_free_scratch(r);
++	h->frozen = 1;
++	h->nel -= pos;
++	return pos;
++}
++
++void fl_avtab_compute(avtab_t *h, avtab_key_t *key, struct sepol_av_decision *avd)
++{
++	struct fl_avruntime *r = h->runtime;
++	uint32_t slot = avtab_hash(key, h->mask);
++	for (uint32_t i = r->offsets[slot]; i < r->offsets[slot + 1]; ++i) {
++		const struct fl_avrow *row = &r->rows[i];
++		if (key->source_type != row->key.source_type ||
++		    key->target_type != row->key.target_type ||
++		    key->target_class != row->key.target_class)
++			continue;
++		switch (row->key.specified) {
++		case AVTAB_ALLOWED: avd->allowed |= row->data; break;
++		case AVTAB_AUDITALLOW: avd->auditallow |= row->data; break;
++		case AVTAB_AUDITDENY: avd->auditdeny &= row->data; break;
++		}
++	}
++}
+diff --git a/src/avtab.c b/src/avtab.c
+index b2fa8d8..0a06851 100644
+--- a/src/avtab.c
++++ b/src/avtab.c
+@@ -89,6 +89,9 @@ static inline int avtab_hash(struct avtab_key *keyp, uint32_t mask)
+ 	return hash & mask;
+ }
+ 
++#include <sepol/policydb/services.h>
++#include "avtab-runtime.inc"
++
+ static avtab_ptr_t
+ avtab_insert_node(avtab_t * h, int hvalue, avtab_ptr_t prev, avtab_key_t * key,
+ 		  avtab_datum_t * datum)
+@@ -96,7 +99,13 @@ avtab_insert_node(avtab_t * h, int hvalue, avtab_ptr_t prev, avtab_key_t * key,
+ 	avtab_ptr_t newnode;
+ 	avtab_extended_perms_t *xperms;
+ 
+-	newnode = (avtab_ptr_t) malloc(sizeof(struct avtab_node));
++	if (h->frozen)
++		return NULL;
++	if (h->runtime && h->runtime->used < h->runtime->capacity &&
++	    fl_avtab_vector(key->specified))
++		newnode = &h->runtime->scratch[h->runtime->used++];
++	else
++		newnode = (avtab_ptr_t) malloc(sizeof(struct avtab_node));
+ 	if (newnode == NULL)
+ 		return NULL;
+ 	memset(newnode, 0, sizeof(struct avtab_node));
+@@ -320,10 +329,14 @@ void avtab_destroy(avtab_t * h)
+ 			}
+ 			temp = cur;
+ 			cur = cur->next;
+-			free(temp);
++			if (!fl_avtab_pooled(h->runtime, temp))
++				free(temp);
+ 		}
+ 		h->htable[i] = NULL;
+ 	}
++	fl_avtab_release(h->runtime);
++	h->runtime = NULL;
++	h->frozen = 0;
+ 	free(h->htable);
+ 	h->htable = NULL;
+ 	h->nslot = 0;
+@@ -355,8 +368,7 @@ int avtab_map(const avtab_t * h,
+ 
+ int avtab_init(avtab_t * h)
+ {
+-	h->htable = NULL;
+-	h->nel = 0;
++	*h = (avtab_t){0};
+ 	return 0;
+ }
+ 
+@@ -367,6 +379,8 @@ int avtab_alloc(avtab_t *h, uint32_t nrules)
+ 	uint32_t work = nrules;
+ 	uint32_t nslot = 0;
+ 
++	h->runtime = NULL;
++	h->runtime_reader = h->frozen = 0;
+ 	if (nrules == 0)
+ 		goto out;
+ 
+@@ -605,12 +619,15 @@ int avtab_read(avtab_t * a, struct policy_file *fp, uint32_t vers)
+ 		goto bad;
+ 	}
+ 
++	unsigned int runtime_reader = a->runtime_reader;
+ 	rc = avtab_alloc(a, nel);
+ 	if (rc) {
+ 		ERR(fp->handle, "out of memory");
+ 		goto bad;
+ 	}
+ 
++	if (runtime_reader && vers >= POLICYDB_VERSION_AVTAB)
++		fl_avtab_reserve(a, nel, runtime_reader);
+ 	for (i = 0; i < nel; i++) {
+ 		rc = avtab_read_item(fp, vers, a, avtab_insertf, NULL);
+ 		if (rc) {
+diff --git a/src/policydb.c b/src/policydb.c
+index 8443380..28ba221 100644
+--- a/src/policydb.c
++++ b/src/policydb.c
+@@ -4139,6 +4139,36 @@ static sepol_access_vector_t policydb_string_to_av_perm(
+ }
+ 
+ 
++/* The input traverses types in ascending order. Each reverse bitmap thus
++ * receives monotonically increasing bit numbers, including the self bit.
++ * Keep a tail only during import so large attributes do not rescan every
++ * earlier word for every additional member. */
++static int append_type_member(ebitmap_t *e, ebitmap_node_t **tails,
++                              uint32_t attr, uint32_t bit)
++{
++	if (!tails)
++		return ebitmap_set_bit(&e[attr], bit, 1);
++	ebitmap_node_t *node = tails[attr];
++	uint32_t start = bit & ~(MAPSIZE - 1);
++	if (!node || node->startbit != start) {
++		uint32_t high = start + MAPSIZE;
++		if (!high)
++			return -EINVAL;
++		ebitmap_node_t *next = calloc(1, sizeof(*next));
++		if (!next)
++			return -ENOMEM;
++		next->startbit = start;
++		if (node)
++			node->next = next;
++		else
++			e[attr].node = next;
++		e[attr].highbit = high;
++		node = tails[attr] = next;
++	}
++	node->map |= MAPBIT << (bit - start);
++	return 0;
++}
++
+ /*
+  * Read the configuration data from a policy database binary
+  * representation file into a policy database structure.
+@@ -4152,7 +4182,7 @@ int policydb_read(policydb_t * p, struct policy_file *fp, unsigned verbose)
+ 	char *policydb_str;
+ 	const struct policydb_compat_info *info;
+ 	unsigned int policy_type, bufindex;
+-	ebitmap_node_t *tnode;
++	ebitmap_node_t *tnode, **tails = NULL;
+ 	int rc;
+ 
+ 	/* Read the magic number and string length. */
+@@ -4453,28 +4483,27 @@ int policydb_read(policydb_t * p, struct policy_file *fp, unsigned verbose)
+ 		p->attr_type_map = calloc(p->p_types.nprim, sizeof(ebitmap_t));
+ 		if (!p->type_attr_map || !p->attr_type_map)
+ 			goto bad;
++		tails = calloc(p->p_types.nprim, sizeof(*tails));
+ 		for (i = 0; i < p->p_types.nprim; i++) {
+ 			if (r_policyvers >= POLICYDB_VERSION_AVTAB) {
+ 				if (ebitmap_read(&p->type_attr_map[i], fp))
+ 					goto bad;
+-				ebitmap_for_each_positive_bit(&p->type_attr_map[i],
+-							 tnode, j) {
+-					if (i == j)
+-						continue;
+-
+-					if (j >= p->p_types.nprim)
+-						goto bad;
+-
+-					if (ebitmap_set_bit
+-					    (&p->attr_type_map[j], i, 1))
+-						goto bad;
++				for (tnode = p->type_attr_map[i].node; tnode; tnode = tnode->next) {
++					for (MAPTYPE bits = tnode->map; bits; bits &= bits - 1) {
++						j = tnode->startbit + __builtin_ctzll(bits);
++						if (i == j)
++							continue;
++						if (j >= p->p_types.nprim ||
++						    append_type_member(p->attr_type_map, tails, j, i))
++							goto bad;
++					}
+ 				}
+ 			}
+ 			/* add the type itself as the degenerate case */
+ 			if (p->type_val_to_struct[i] && ebitmap_set_bit(&p->type_attr_map[i], i, 1))
+ 				goto bad;
+ 			if (p->type_val_to_struct[i] && p->type_val_to_struct[i]->flavor != TYPE_ATTRIB) {
+-				if (ebitmap_set_bit(&p->attr_type_map[i], i, 1))
++				if (append_type_member(p->attr_type_map, tails, i, i))
+ 					goto bad;
+ 			}
+ 		}
+@@ -4483,8 +4512,10 @@ int policydb_read(policydb_t * p, struct policy_file *fp, unsigned verbose)
+ 	if (policydb_validate(fp->handle, p))
+ 		goto bad;
+ 
++	free(tails);
+ 	return POLICYDB_SUCCESS;
+       bad:
++	free(tails);
+ 	return POLICYDB_ERROR;
+ }
+ 
+diff --git a/src/services.c b/src/services.c
+index f3231f1..6848feb 100644
+--- a/src/services.c
++++ b/src/services.c
+@@ -951,7 +951,9 @@ static int context_struct_compute_av(context_struct_t * scontext,
+ 		ebitmap_for_each_positive_bit(tattr, tnode, j) {
+ 			avkey.source_type = i + 1;
+ 			avkey.target_type = j + 1;
+-			for (node =
++			if (policydb->te_avtab.frozen) {
++				fl_avtab_compute(&policydb->te_avtab, &avkey, avd);
++			} else for (node =
+ 			     avtab_search_node(&policydb->te_avtab, &avkey);
+ 			     node != NULL;
+ 			     node =

@@ -1,0 +1,12 @@
+diff --git a/lscno_def.h b/lscno_def.h
+index 0e2194c..5550bbe 100644
+--- a/lscno_def.h
++++ b/lscno_def.h
+@@ -64,6 +64,7 @@ LSCNO_DEF(fchdir, 50)
+ LSCNO_DEF(chroot, 51)
+ LSCNO_DEF(fchmod, 52)
+ LSCNO_DEF(fchmodat, 53)
++LSCNO_DEF(fchmodat2, 452)
+ LSCNO_DEF(fchownat, 54)
+ LSCNO_DEF(fchown, 55)
+ LSCNO_DEF(openat, 56)

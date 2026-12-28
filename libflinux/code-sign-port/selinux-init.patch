@@ -1,0 +1,77 @@
+--- a/security/selinux/ss/policydb_hkip.c
++++ b/security/selinux/ss/policydb_hkip.c
+@@ -2456,10 +2456,13 @@
+ 	const struct policydb_compat_info *info;
+ 
+ #ifdef CONFIG_HM_SEPOL_POLICYDB
++	/* Zircon has no vendor initializer. Always build the native tables
++	 * and propagate any registered provider's subsequent error. */
++	policydb_init(p);
++	rc = 0;
+ 	trace_ldk_vh_sel_policydb_init(p, &rc);
+-	if (rc) {
++	if (rc)
+ 		goto out;
+-	}
+ #else
+ 	policydb_init(p);
+ #endif
+--- a/security/selinux/ss/services.h
++++ b/security/selinux/ss/services.h
+@@ -26,6 +26,7 @@
+ 	struct policydb policydb;
+ 	struct selinux_map map;
+ 	u32 latest_granting;
++	bool zircon_pool_owned;
+ } __randomize_layout;
+ 
+ struct convert_context_args {
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -2162,13 +2162,15 @@
+ 	kfree(policy->map.mapping);
+ 	policydb_destroy(&policy->policydb);
+ 	kfree(policy->sidtab);
+-	kfree(policy);
++	if (!policy->zircon_pool_owned)
++		kfree(policy);
+ }
+ 
+ static void selinux_policy_cond_free(struct selinux_policy *policy)
+ {
+ 	cond_policydb_destroy_dup(&policy->policydb);
+-	kfree(policy);
++	if (!policy->zircon_pool_owned)
++		kfree(policy);
+ }
+ 
+ void selinux_policy_cancel(struct selinux_load_state *load_state)
+@@ -2279,6 +2281,10 @@
+ 	if (!newpolicy)
+ 		return -ENOMEM;
+ 
++#ifdef CONFIG_HKIP_SELINUX_PROT
++	/* The Zircon pool is monotonic and sealed after policy load. */
++	newpolicy->zircon_pool_owned = true;
++#endif
+ 	newpolicy->sidtab = kzalloc(sizeof(*newpolicy->sidtab), GFP_KERNEL);
+ 	if (!newpolicy->sidtab) {
+ 		rc = -ENOMEM;
+@@ -2360,7 +2366,8 @@
+ err_sidtab:
+ 	kfree(newpolicy->sidtab);
+ err_policy:
+-	kfree(newpolicy);
++	if (!newpolicy->zircon_pool_owned)
++		kfree(newpolicy);
+ 
+ 	return rc;
+ }
+@@ -3065,6 +3072,7 @@
+ 	newpolicy = kmemdup(oldpolicy, sizeof(*newpolicy), GFP_KERNEL);
+ 	if (!newpolicy)
+ 		return -ENOMEM;
++	newpolicy->zircon_pool_owned = false;
+ 
+ 	/*
+ 	 * Deep copy only the parts of the policydb that might be

@@ -1,0 +1,703 @@
+diff --git b/arch/liblinux/include/liblinux/fl_seccomp.h b/arch/liblinux/include/liblinux/fl_seccomp.h
+new file mode 100644
+index 0000000..dbea5c6
+--- /dev/null
++++ b/arch/liblinux/include/liblinux/fl_seccomp.h
+@@ -0,0 +1,201 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef LIBLINUX_FL_SECCOMP_H
++#define LIBLINUX_FL_SECCOMP_H
++
++#include <stdint.h>
++
++/* Huawei 6.6 UAPI linux/filter.h and linux/bpf_common.h. */
++struct fl_insn {
++    uint16_t code;
++    uint8_t jt, jf;
++    uint32_t k;
++};
++_Static_assert(sizeof(struct fl_insn) == 8, "classic BPF instruction ABI");
++
++enum {
++    FL_CBPF_MAX = 4096,
++    FL_CBPF_WORDS = 16,
++    FL_CBPF_DATA = 64,
++    FL_CBPF_LDI = 0x00, FL_CBPF_LDXI = 0x01,
++    FL_CBPF_ST = 0x02, FL_CBPF_STX = 0x03,
++    FL_CBPF_LDABS = 0x20,
++    FL_CBPF_LDM = 0x60, FL_CBPF_LDXM = 0x61,
++    FL_CBPF_LDLEN = 0x80, FL_CBPF_LDXLEN = 0x81,
++    FL_CBPF_TAX = 0x07, FL_CBPF_TXA = 0x87,
++    FL_CBPF_X = 0x08, /* source selector for binary ALU ops and comparisons */
++    FL_CBPF_ADD = 0x04, FL_CBPF_SUB = 0x14,
++    FL_CBPF_MUL = 0x24, FL_CBPF_DIV = 0x34,
++    FL_CBPF_OR = 0x44, FL_CBPF_AND = 0x54,
++    FL_CBPF_LSH = 0x64, FL_CBPF_RSH = 0x74,
++    FL_CBPF_NEG = 0x84, FL_CBPF_XOR = 0xa4,
++    FL_CBPF_JA = 0x05, FL_CBPF_JEQ = 0x15, FL_CBPF_JGT = 0x25,
++    FL_CBPF_JGE = 0x35, FL_CBPF_JSET = 0x45,
++    FL_CBPF_RETK = 0x06, FL_CBPF_RETA = 0x16
++};
++
++/* net/core/filter.c bpf_check_classic and check_load_and_stores, restricted
++ * to kernel/seccomp.c seccomp_check_filter. A scratch read is legal only if
++ * every incoming path initialized that slot. All edges point forward. */
++static inline int fl_bpf_validate(const struct fl_insn *p, unsigned len)
++{
++    if (!p || !len || len > FL_CBPF_MAX ||
++        (p[len - 1].code != FL_CBPF_RETK && p[len - 1].code != FL_CBPF_RETA))
++        return -22;
++
++    uint16_t incoming[FL_CBPF_MAX], initialized = 0;
++    for (unsigned i = 0; i < len; ++i)
++        incoming[i] = UINT16_MAX;
++    for (unsigned i = 0; i < len; ++i) {
++        const struct fl_insn op = p[i];
++        unsigned remaining = len - i - 1;
++        initialized &= incoming[i];
++        switch (op.code) {
++        case FL_CBPF_LDABS:
++            if (op.k >= FL_CBPF_DATA || (op.k & 3))
++                return -22;
++            break;
++        case FL_CBPF_ST: case FL_CBPF_STX:
++            if (op.k >= FL_CBPF_WORDS)
++                return -22;
++            initialized |= 1u << op.k;
++            break;
++        case FL_CBPF_LDM: case FL_CBPF_LDXM:
++            if (op.k >= FL_CBPF_WORDS || !(initialized & (1u << op.k)))
++                return -22;
++            break;
++        case FL_CBPF_DIV:
++            if (!op.k)
++                return -22;
++            break;
++        case FL_CBPF_LSH: case FL_CBPF_RSH:
++            if (op.k >= 32)
++                return -22;
++            break;
++        case FL_CBPF_JA:
++            if (op.k >= remaining)
++                return -22;
++            incoming[i + 1 + op.k] &= initialized;
++            initialized = UINT16_MAX;
++            break;
++        case FL_CBPF_JEQ: case FL_CBPF_JEQ | FL_CBPF_X:
++        case FL_CBPF_JGT: case FL_CBPF_JGT | FL_CBPF_X:
++        case FL_CBPF_JGE: case FL_CBPF_JGE | FL_CBPF_X:
++        case FL_CBPF_JSET: case FL_CBPF_JSET | FL_CBPF_X:
++            if (op.jt >= remaining || op.jf >= remaining)
++                return -22;
++            incoming[i + 1 + op.jt] &= initialized;
++            incoming[i + 1 + op.jf] &= initialized;
++            initialized = UINT16_MAX;
++            break;
++        case FL_CBPF_RETK: case FL_CBPF_RETA:
++        case FL_CBPF_LDI: case FL_CBPF_LDXI:
++        case FL_CBPF_LDLEN: case FL_CBPF_LDXLEN:
++        case FL_CBPF_TXA: case FL_CBPF_TAX:
++        case FL_CBPF_NEG:
++        case FL_CBPF_ADD: case FL_CBPF_ADD | FL_CBPF_X:
++        case FL_CBPF_SUB: case FL_CBPF_SUB | FL_CBPF_X:
++        case FL_CBPF_MUL: case FL_CBPF_MUL | FL_CBPF_X:
++        case FL_CBPF_AND: case FL_CBPF_AND | FL_CBPF_X:
++        case FL_CBPF_OR:  case FL_CBPF_OR  | FL_CBPF_X:
++        case FL_CBPF_XOR: case FL_CBPF_XOR | FL_CBPF_X:
++        case FL_CBPF_DIV | FL_CBPF_X:
++        case FL_CBPF_LSH | FL_CBPF_X:
++        case FL_CBPF_RSH | FL_CBPF_X:
++            break;
++        default:
++            return -22;
++        }
++    }
++    return 0;
++}
++
++/* Only execute the immutable supervisor copy accepted by fl_bpf_validate.
++ * The ARM64 seccomp_data buffer is little endian and may be unaligned.
++ * Invalid execution returns SECCOMP_RET_KILL_PROCESS. DIV X by zero returns
++ * zero (KILL_THREAD), matching the classic-to-eBPF conversion in filter.c. */
++static inline uint32_t fl_bpf_run(const struct fl_insn *p, unsigned len,
++                                  const uint8_t data[64])
++{
++    const uint32_t kill_process = UINT32_C(0x80000000);
++    if (!p || !data || !len || len > FL_CBPF_MAX)
++        return kill_process;
++    uint32_t a = 0, x = 0, mem[FL_CBPF_WORDS] = {0};
++    unsigned initialized = 0;
++    for (unsigned pc = 0; pc < len; ) {
++        const struct fl_insn op = p[pc++];
++        uint32_t rhs = op.code & FL_CBPF_X ? x : op.k;
++        unsigned jump = 0;
++        switch (op.code) {
++        case FL_CBPF_LDI: a = op.k; break;
++        case FL_CBPF_LDXI: x = op.k; break;
++        case FL_CBPF_LDLEN: a = FL_CBPF_DATA; break;
++        case FL_CBPF_LDXLEN: x = FL_CBPF_DATA; break;
++        case FL_CBPF_TAX: x = a; break;
++        case FL_CBPF_TXA: a = x; break;
++        case FL_CBPF_LDABS: {
++            if (op.k >= FL_CBPF_DATA || (op.k & 3))
++                return kill_process;
++            const uint8_t *v = data + op.k;
++            a = (uint32_t)v[0] | (uint32_t)v[1] << 8 |
++                (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
++            break;
++        }
++        case FL_CBPF_ST: case FL_CBPF_STX:
++            if (op.k >= FL_CBPF_WORDS)
++                return kill_process;
++            mem[op.k] = op.code == FL_CBPF_ST ? a : x;
++            initialized |= 1u << op.k;
++            break;
++        case FL_CBPF_LDM: case FL_CBPF_LDXM:
++            if (op.k >= FL_CBPF_WORDS || !(initialized & (1u << op.k)))
++                return kill_process;
++            if (op.code == FL_CBPF_LDM)
++                a = mem[op.k];
++            else
++                x = mem[op.k];
++            break;
++        case FL_CBPF_NEG: a = 0u - a; break;
++        case FL_CBPF_ADD: case FL_CBPF_ADD | FL_CBPF_X: a += rhs; break;
++        case FL_CBPF_SUB: case FL_CBPF_SUB | FL_CBPF_X: a -= rhs; break;
++        case FL_CBPF_MUL: case FL_CBPF_MUL | FL_CBPF_X: a *= rhs; break;
++        case FL_CBPF_OR:  case FL_CBPF_OR  | FL_CBPF_X: a |= rhs; break;
++        case FL_CBPF_AND: case FL_CBPF_AND | FL_CBPF_X: a &= rhs; break;
++        case FL_CBPF_XOR: case FL_CBPF_XOR | FL_CBPF_X: a ^= rhs; break;
++        case FL_CBPF_DIV: case FL_CBPF_DIV | FL_CBPF_X:
++            if (!rhs)
++                return op.code == FL_CBPF_DIV ? kill_process : 0;
++            a /= rhs;
++            break;
++        case FL_CBPF_LSH: case FL_CBPF_LSH | FL_CBPF_X:
++        case FL_CBPF_RSH: case FL_CBPF_RSH | FL_CBPF_X:
++            if (!(op.code & FL_CBPF_X) && rhs >= 32)
++                return kill_process;
++            rhs &= 31;
++            a = (op.code & ~FL_CBPF_X) == FL_CBPF_LSH ? a << rhs : a >> rhs;
++            break;
++        case FL_CBPF_JA:
++            jump = op.k;
++            break;
++        case FL_CBPF_JEQ: case FL_CBPF_JEQ | FL_CBPF_X:
++            jump = a == rhs ? op.jt : op.jf;
++            break;
++        case FL_CBPF_JGT: case FL_CBPF_JGT | FL_CBPF_X:
++            jump = a > rhs ? op.jt : op.jf;
++            break;
++        case FL_CBPF_JGE: case FL_CBPF_JGE | FL_CBPF_X:
++            jump = a >= rhs ? op.jt : op.jf;
++            break;
++        case FL_CBPF_JSET: case FL_CBPF_JSET | FL_CBPF_X:
++            jump = (a & rhs) ? op.jt : op.jf;
++            break;
++        case FL_CBPF_RETK: return op.k;
++        case FL_CBPF_RETA: return a;
++        default: return kill_process;
++        }
++        if (jump >= len - pc)
++            return kill_process;
++        pc += jump;
++    }
++    return kill_process;
++}
++#endif
+diff --git a/arch/liblinux/kernel/nohz.c b/arch/liblinux/kernel/nohz.c
+index 825d226..ae229cb 100644
+--- a/arch/liblinux/kernel/nohz.c
++++ b/arch/liblinux/kernel/nohz.c
+@@ -28,71 +28,18 @@ bool check_do_timer_none()
+ 	return (tick_do_timer_cpu == TICK_DO_TIMER_NONE);
+ }
+ 
+-static void __try_stop_tick(void)
+-{
+-	int ret;
+-
+-	tick_nohz_idle_enter();
+-	local_irq_disable();
+-	tick_nohz_idle_stop_tick();
+-	ret = tick_nohz_tick_stopped();
+-	local_irq_enable();
+-
+-	if (ret == 0) {
+-		tick_nohz_idle_exit();
+-	}
+-}
+-
+ void liblinux_try_stop_tick(void)
+ {
+-	struct tick_sched *ts;
+-	struct clock_event_device *dev;
+-	int this_cpu;
+-
+-	this_cpu = get_cpu();
+-	if (this_cpu == 0) {
+-		goto out;
+-	}
+-
+-	ts = tick_get_tick_sched(this_cpu);
+-	dev = __this_cpu_read(tick_cpu_device.evtdev);
+-
+ 	/*
+-	 * Still in idle, but tick is restarted somewhere.
+-	 * Do the last part of exiting idle status here.
++	 * In liblinux the callers of liblinux_try_stop_tick() run on the shared
++	 * kevtd / cpu_worker pthreads, not on a real cpu_idle_loop with an
++	 * PF_IDLE task. Entering tick_nohz_idle_enter() here leaves ts->inidle
++	 * set on a non-idle context and stops the clockevent one-shot; once the
++	 * Zircon vtimer deadline becomes ZX_TIME_INFINITE nothing reliably
++	 * restarts it for local timer-wheel timers, freezing jiffies users
++	 * such as schedule_timeout() and jbd2 commit timers. Keep the tick
++	 * running on every virtual CPU instead.
+ 	 */
+-	if (ts->inidle) {
+-		tick_nohz_idle_exit();
+-		if (clockevent_state_oneshot_stopped(dev)) {
+-			pr_warn("kevtd/%d: dev state is still oneshot_stopped, tick_stopped=%d\n",
+-				this_cpu, ts->tick_stopped);
+-		}
+-		goto out;
+-	}
+-
+-	/* Stop tick when there is only kevtd running */
+-	if (need_resched()) {
+-		goto out;
+-	}
+-	if (unlikely(local_softirq_pending())) {
+-		goto out;
+-	}
+-
+-	/*
+-	 * Keep tick to accelerate suspend process
+-	 */
+-	if (READ_ONCE(in_suspend_process)) {
+-		goto out;
+-	}
+-
+-	if (per_cpu(rcu_needs_qs, this_cpu)) {
+-		goto out;
+-	}
+-
+-	__try_stop_tick();
+-
+-out:
+-	put_cpu();
+ }
+ EXPORT_SYMBOL(liblinux_try_stop_tick);
+ 
+diff --git a/arch/liblinux/mm/init.c b/arch/liblinux/mm/init.c
+index 2b5a91a..5b01226 100644
+--- a/arch/liblinux/mm/init.c
++++ b/arch/liblinux/mm/init.c
+@@ -102,11 +102,8 @@ void memmap_init_zone_range(struct zone *zone,
+ 	start_pfn = clamp(start_pfn, zone_start_pfn, zone_end_pfn);
+ 	end_pfn = clamp(end_pfn, zone_start_pfn, zone_end_pfn);
+ 
+-	if (start_pfn >= end_pfn) {
+-		pr_warn("liblinux: %s: start_pfn=0x%lx, end_pfn=0x%lx\n",
+-			__func__, start_pfn, end_pfn);
++	if (start_pfn >= end_pfn)
+ 		return;
+-	}
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+ 	memmap_init_zone(end_pfn - start_pfn, nid, zone_id, start_pfn,
+@@ -157,6 +154,8 @@ static void __init init_kmap_random(struct liblinux_pool_base *pool_base)
+ 	kmap_offset &= (~(SZ_2M - 1)); /* clear low bits */
+ 	kmap_offset &= ((1UL << (VA_BITS - 2)) - 1); /* clear high bits */
+ 	pool_base->kmap_virt_start = PAGE_OFFSET;
++	/* Move both ends so the randomized window retains its configured size. */
++	pool_base->kmap_virt_end = PAGE_OFFSET + LIBLINUX_KMAP_SIZE;
+ }
+ #else
+ static void __init init_kmap_random(struct liblinux_pool_base *pool_base)
+@@ -345,9 +344,7 @@ static int __init arch_vmemmap_init(unsigned long long start, unsigned long long
+ void __init arch_page_alloc_init(void)
+ {
+ 	int ret;
+-#ifdef CONFIG_PCI
+-	void *pci_vaddr = NULL;
+-#endif
++	unsigned int attempt;
+ #ifdef CONFIG_HIGHMEM
+ 	void *kmap_vaddr = NULL;
+ #endif
+@@ -360,7 +357,41 @@ void __init arch_page_alloc_init(void)
+ 	};
+ 	struct liblinux_page_allocator *page_pool_main = NULL;
+ 
+-	init_kmap_random(&pool_base);
++	/* Both fixed ranges must fit before VMEMMAP_START is published.
++	 * The PAL leaves existing mappings intact on -EEXIST. Only release
++	 * the PCI reservation made by this attempt, never the conflict.
++	 */
++	for (attempt = 0; ; attempt++) {
++		bool retry = IS_ENABLED(CONFIG_RANDOMIZE_BASE) &&
++			     !IS_ENABLED(CONFIG_KASAN) && attempt < 7;
++#ifdef CONFIG_PCI
++		void *pci;
++#endif
++		init_kmap_random(&pool_base);
++#ifdef CONFIG_PCI
++		pci = liblinux_pal_vm_prepare((unsigned long)PCI_IOBASE,
++					      PAGE_ALIGN(IO_SPACE_LIMIT),
++					      PROT_READ | PROT_WRITE,
++					      LIBLINUX_PAL_REMAP_DEVICE);
++		if (!pci) {
++			if (!retry)
++				panic("reserve range for PCI_IO (0x%p,size=0x%x)\n",
++				      PCI_IOBASE, IO_SPACE_LIMIT);
++			pr_warn("PCI_IO reservation failed, retrying kernel layout\n");
++			continue;
++		}
++#endif
++		ret = liblinux_pal_page_alloc_init(&pool_base, &ram_info);
++		if (!ret)
++			break;
++#ifdef CONFIG_PCI
++		if (liblinux_pal_vm_unmap(pci))
++			panic("failed to release PCI_IO reservation\n");
++#endif
++		if (ret != -EEXIST || !retry)
++			panic("page_alloc init failed: %d\n", ret);
++		pr_warn("KMAP reservation failed, retrying kernel layout\n");
++	}
+ 
+ #ifdef CONFIG_HIGHMEM
+ 	/* prepare highmem page */
+@@ -377,21 +408,6 @@ void __init arch_page_alloc_init(void)
+     }
+ #endif
+ 
+-#ifdef CONFIG_PCI
+-	/* reserve virtual space for `PCI IO SAPCE` with RW */
+-	pci_vaddr = liblinux_pal_vm_prepare((unsigned long)PCI_IOBASE, PAGE_ALIGN(IO_SPACE_LIMIT),
+-					    PROT_READ | PROT_WRITE, LIBLINUX_PAL_REMAP_DEVICE);
+-	if (pci_vaddr == NULL) {
+-		panic("reserve range for PCI_IO (0x%p,size=0x%x)\n",
+-		       PCI_IOBASE, IO_SPACE_LIMIT);
+-	}
+-#endif
+-
+-	ret = liblinux_pal_page_alloc_init(&pool_base, &ram_info);
+-	if (ret < 0) {
+-		panic("page_alloc init failed: %d\n", ret);
+-	}
+-
+ #ifdef CONFIG_HIGHMEM
+ 	/* prepare highmem */
+ 	highmem_kmap_base = FIXADDR_TOP - HIGHMEM_KMAP_SIZE;
+diff --git a/arch/liblinux/mm/memory.c b/arch/liblinux/mm/memory.c
+index c576ddf..54ca6e7 100644
+--- a/arch/liblinux/mm/memory.c
++++ b/arch/liblinux/mm/memory.c
+@@ -280,7 +280,17 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
+ 	nr_pages = READ_ONCE(fault_around_bytes) >> PAGE_SHIFT;
+ 	mask = ~(nr_pages * PAGE_SIZE - 1) & PAGE_MASK;
+ 
+-	vmf->address = max(address & mask, vmf->vma->vm_start);
++	/* Linux 6.6 makes the input portion of vm_fault const. Keep the
++	 * caller's original fault intact for the single-page fallback.
++	 */
++	struct vm_fault around = {
++		.vma = vmf->vma,
++		.address = max(address & mask, vmf->vma->vm_start),
++		.pgoff = vmf->pgoff,
++		.gfp_mask = vmf->gfp_mask,
++		.flags = vmf->flags,
++	};
++	vmf = &around;
+ 	off = ((address - vmf->address) >> PAGE_SHIFT) & (PTRS_PER_PTE - 1);
+ 	start_pgoff -= off;
+ 
+@@ -305,8 +315,6 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
+ 	if (!pte_none(*vmf->pte))
+ 		ret = VM_FAULT_NOPAGE;
+ out:
+-	vmf->address = address;
+-	vmf->pte = NULL;
+ 	return ret;
+ }
+ 
+diff --git b/arch/liblinux/net/fl_ether.c b/arch/liblinux/net/fl_ether.c
+new file mode 100644
+index 0000000..43b6389
+--- /dev/null
++++ b/arch/liblinux/net/fl_ether.c
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Ethernet boundary for PAL-owned hardware. The supervisor calls the
++ * fl_eth_* entry points on a liblinux kthread. The transport supplies
++ * complete Ethernet frames without an FCS and owns link negotiation.
++ */
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <linux/skbuff.h>
++#include <net/net_namespace.h>
++
++#define FL_ETH_DEPTH 128
++
++struct fl_eth {
++	struct sk_buff_head pending;
++	atomic64_t rx_packets, rx_bytes, tx_packets, tx_bytes;
++};
++
++int fl_eth_register(const unsigned char *mac);
++void fl_eth_unregister(int index);
++int fl_eth_link(int index, int up);
++int fl_eth_up(int index, int up);
++int fl_eth_rx(int index, const void *frame, unsigned int len);
++int fl_eth_tx(int index, void *frame, unsigned int capacity);
++
++static int fl_eth_open(struct net_device *dev)
++{
++	netif_start_queue(dev);
++	return 0;
++}
++
++static void fl_eth_flush(struct net_device *dev)
++{
++	struct fl_eth *eth = netdev_priv(dev);
++	struct sk_buff *skb;
++
++	while ((skb = skb_dequeue(&eth->pending))) {
++		dev_core_stats_tx_dropped_inc(dev);
++		kfree_skb(skb);
++	}
++}
++
++static int fl_eth_stop(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	fl_eth_flush(dev);
++	return 0;
++}
++
++static netdev_tx_t fl_eth_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct fl_eth *eth = netdev_priv(dev);
++	struct sk_buff_head *q = &eth->pending;
++
++	if (unlikely(!netif_carrier_ok(dev) || skb->len < ETH_HLEN ||
++		     skb->len > VLAN_ETH_FRAME_LEN)) {
++		dev_core_stats_tx_dropped_inc(dev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	/* Stop while holding the dequeue lock to avoid a lost wakeup. */
++	spin_lock_bh(&q->lock);
++	if (unlikely(q->qlen == FL_ETH_DEPTH)) {
++		netif_stop_queue(dev);
++		spin_unlock_bh(&q->lock);
++		return NETDEV_TX_BUSY;
++	}
++	skb_tx_timestamp(skb);
++	__skb_queue_tail(q, skb);
++	if (q->qlen == FL_ETH_DEPTH)
++		netif_stop_queue(dev);
++	spin_unlock_bh(&q->lock);
++	return NETDEV_TX_OK;
++}
++
++static void fl_eth_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
++{
++	struct fl_eth *eth = netdev_priv(dev);
++
++	s->rx_packets = atomic64_read(&eth->rx_packets);
++	s->rx_bytes = atomic64_read(&eth->rx_bytes);
++	s->tx_packets = atomic64_read(&eth->tx_packets);
++	s->tx_bytes = atomic64_read(&eth->tx_bytes);
++}
++
++static const struct net_device_ops fl_eth_ops = {
++	.ndo_open = fl_eth_open,
++	.ndo_stop = fl_eth_stop,
++	.ndo_start_xmit = fl_eth_xmit,
++	.ndo_validate_addr = eth_validate_addr,
++	.ndo_get_stats64 = fl_eth_stats,
++};
++
++int fl_eth_register(const unsigned char *mac)
++{
++	u8 addr[ETH_ALEN] __aligned(2);
++	struct net_device *dev;
++	struct fl_eth *eth;
++	int ret;
++
++	if (!mac)
++		return -EINVAL;
++	memcpy(addr, mac, ETH_ALEN);
++	if (!is_valid_ether_addr(addr))
++		return -EADDRNOTAVAIL;
++	dev = alloc_etherdev(sizeof(*eth));
++	if (!dev)
++		return -ENOMEM;
++	eth = netdev_priv(dev);
++	skb_queue_head_init(&eth->pending);
++	dev->netdev_ops = &fl_eth_ops;
++	dev->max_mtu = ETH_DATA_LEN;
++	eth_hw_addr_set(dev, addr);
++	netif_carrier_off(dev);
++	ret = register_netdev(dev);
++	if (ret) {
++		free_netdev(dev);
++		return ret;
++	}
++	return dev->ifindex;
++}
++
++/* Keep other devices (including loopback) inaccessible through this ABI. */
++static struct net_device *fl_eth_find(int index)
++{
++	struct net_device *dev = dev_get_by_index(&init_net, index);
++
++	if (dev && dev->netdev_ops != &fl_eth_ops) {
++		dev_put(dev);
++		return NULL;
++	}
++	return dev;
++}
++
++void fl_eth_unregister(int index)
++{
++	struct net_device *dev;
++
++	rtnl_lock();
++	dev = __dev_get_by_index(&init_net, index);
++	if (!dev || dev->netdev_ops != &fl_eth_ops) {
++		rtnl_unlock();
++		return;
++	}
++	unregister_netdevice(dev);
++	rtnl_unlock();
++	free_netdev(dev);
++}
++
++int fl_eth_link(int index, int up)
++{
++	struct net_device *dev;
++	int ret = -ENODEV;
++
++	rtnl_lock();
++	dev = __dev_get_by_index(&init_net, index);
++	if (dev && dev->netdev_ops == &fl_eth_ops) {
++		if (up) {
++			netif_carrier_on(dev);
++			if (netif_running(dev))
++				netif_wake_queue(dev);
++		} else {
++			netif_carrier_off(dev);
++			netif_tx_disable(dev);
++			fl_eth_flush(dev);
++		}
++		ret = 0;
++	}
++	rtnl_unlock();
++	return ret;
++}
++
++int fl_eth_up(int index, int up)
++{
++	struct net_device *dev;
++	int ret = -ENODEV;
++
++	rtnl_lock();
++	dev = __dev_get_by_index(&init_net, index);
++	if (dev && dev->netdev_ops == &fl_eth_ops) {
++		if (up) {
++			ret = dev_open(dev, NULL);
++		} else {
++			dev_close(dev);
++			ret = 0;
++		}
++	}
++	rtnl_unlock();
++	return ret;
++}
++
++int fl_eth_rx(int index, const void *frame, unsigned int len)
++{
++	struct fl_eth *eth;
++	struct net_device *dev;
++	struct sk_buff *skb;
++	int ret;
++
++	if (!frame || len < ETH_HLEN || len > VLAN_ETH_FRAME_LEN)
++		return -EINVAL;
++	dev = fl_eth_find(index);
++	if (!dev)
++		return -ENODEV;
++	if (!netif_running(dev) || !netif_carrier_ok(dev)) {
++		ret = -ENETDOWN;
++		goto out;
++	}
++	skb = netdev_alloc_skb_ip_align(dev, len);
++	if (!skb) {
++		dev_core_stats_rx_dropped_inc(dev);
++		ret = -ENOMEM;
++		goto out;
++	}
++	skb_put_data(skb, frame, len);
++	skb->protocol = eth_type_trans(skb, dev);
++	ret = netif_rx(skb);
++	if (ret == NET_RX_SUCCESS) {
++		eth = netdev_priv(dev);
++		atomic64_inc(&eth->rx_packets);
++		atomic64_add(len, &eth->rx_bytes);
++		ret = 0;
++	} else {
++		ret = -ENOBUFS;
++	}
++out:
++	dev_put(dev);
++	return ret;
++}
++
++int fl_eth_tx(int index, void *frame, unsigned int capacity)
++{
++	struct net_device *dev;
++	struct fl_eth *eth;
++	struct sk_buff_head *q;
++	struct sk_buff *skb;
++	int ret = -EAGAIN;
++
++	if (!frame)
++		return -EINVAL;
++	dev = fl_eth_find(index);
++	if (!dev)
++		return -ENODEV;
++	eth = netdev_priv(dev);
++	q = &eth->pending;
++	spin_lock_bh(&q->lock);
++	skb = skb_peek(q);
++	if (!skb || capacity < skb->len) {
++		if (skb)
++			ret = -EMSGSIZE;
++		spin_unlock_bh(&q->lock);
++		goto out;
++	}
++	__skb_unlink(skb, q);
++	if (netif_queue_stopped(dev) && netif_running(dev) && netif_carrier_ok(dev))
++		netif_wake_queue(dev);
++	spin_unlock_bh(&q->lock);
++	ret = skb_copy_bits(skb, 0, frame, skb->len);
++	if (!ret) {
++		ret = skb->len;
++		atomic64_inc(&eth->tx_packets);
++		atomic64_add(ret, &eth->tx_bytes);
++	} else {
++		dev_core_stats_tx_dropped_inc(dev);
++	}
++	consume_skb(skb);
++out:
++	dev_put(dev);
++	return ret;
++}

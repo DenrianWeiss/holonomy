@@ -1,0 +1,90 @@
+// Save the normal AAPCS64 context. Zircon supplies context in x0 and reason in x1.
+.text
+.p2align 2
+.global fl_enter
+.type fl_enter,%function
+fl_enter:
+    stp x29,x30,[sp,#-16]!
+    stp x27,x28,[sp,#-16]!
+    stp x25,x26,[sp,#-16]!
+    stp x23,x24,[sp,#-16]!
+    stp x21,x22,[sp,#-16]!
+    stp x19,x20,[sp,#-16]!
+    stp x18,xzr,[sp,#-16]!
+    stp d8,d9,[sp,#-16]!
+    stp d10,d11,[sp,#-16]!
+    stp d12,d13,[sp,#-16]!
+    stp d14,d15,[sp,#-16]!
+    // Restricted mode shares the hardware SIMD registers with the host.
+    mrs x9,fpcr
+    mrs x10,fpsr
+    stp x9,x10,[sp,#-16]!
+    stp x0,xzr,[sp,#-16]!
+    ldr x9,[x0,#512]
+    ldr x10,[x0,#520]
+    msr fpcr,x9
+    msr fpsr,x10
+    ldp q0,q1,[x0,#0]
+    ldp q2,q3,[x0,#32]
+    ldp q4,q5,[x0,#64]
+    ldp q6,q7,[x0,#96]
+    ldp q8,q9,[x0,#128]
+    ldp q10,q11,[x0,#160]
+    ldp q12,q13,[x0,#192]
+    ldp q14,q15,[x0,#224]
+    ldp q16,q17,[x0,#256]
+    ldp q18,q19,[x0,#288]
+    ldp q20,q21,[x0,#320]
+    ldp q22,q23,[x0,#352]
+    ldp q24,q25,[x0,#384]
+    ldp q26,q27,[x0,#416]
+    ldp q28,q29,[x0,#448]
+    ldp q30,q31,[x0,#480]
+    mov x2,sp
+    adr x1,.Lreturn
+    mov x0,#0
+    bl zx_restricted_enter
+    b .Lrestore
+.Lreturn:
+    mov sp,x0
+    ldr x9,[sp]
+    stp q0,q1,[x9,#0]
+    stp q2,q3,[x9,#32]
+    stp q4,q5,[x9,#64]
+    stp q6,q7,[x9,#96]
+    stp q8,q9,[x9,#128]
+    stp q10,q11,[x9,#160]
+    stp q12,q13,[x9,#192]
+    stp q14,q15,[x9,#224]
+    stp q16,q17,[x9,#256]
+    stp q18,q19,[x9,#288]
+    stp q20,q21,[x9,#320]
+    stp q22,q23,[x9,#352]
+    stp q24,q25,[x9,#384]
+    stp q26,q27,[x9,#416]
+    stp q28,q29,[x9,#448]
+    stp q30,q31,[x9,#480]
+    mrs x10,fpcr
+    str x10,[x9,#512]
+    mrs x10,fpsr
+    str x10,[x9,#520]
+    mov x0,x1
+.Lrestore:
+    add sp,sp,#16
+    ldp x9,x10,[sp],#16
+    msr fpcr,x9
+    msr fpsr,x10
+    ldp d14,d15,[sp],#16
+    ldp d12,d13,[sp],#16
+    ldp d10,d11,[sp],#16
+    ldp d8,d9,[sp],#16
+    ldp x18,xzr,[sp],#16
+    ldp x19,x20,[sp],#16
+    ldp x21,x22,[sp],#16
+    ldp x23,x24,[sp],#16
+    ldp x25,x26,[sp],#16
+    ldp x27,x28,[sp],#16
+    ldp x29,x30,[sp],#16
+    ret
+.size fl_enter,.-fl_enter
+.section .note.GNU-stack,"",%progbits

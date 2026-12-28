@@ -1,0 +1,38 @@
+--- a/security/selinux/ss/hashtab_liblinux.c
++++ b/security/selinux/ss/hashtab_liblinux.c
+@@ -45,6 +45,15 @@
+ 	struct hashtab *h = *hp;
+ 	u32 size = hashtab_compute_size(nel_hint);
+ 
++#ifdef CONFIG_HKIP_SELINUX_PROT
++	if (!h) {
++		h = pzalloc(&selinux_pool, sizeof(*h), PRMEM_NO_FLAGS);
++		if (!h)
++			return -ENOMEM;
++		*hp = h;
++	}
++#endif
++
+ 	/* should already be zeroed, but better be safe */
+ 	h->nel = 0;
+ 	h->size = 0;
+@@ -92,6 +101,9 @@
+ 	struct hashtab_node *cur, *temp;
+ 	struct hashtab *h = *hp;
+ 
++	if (!h)
++		return;
++
+ #ifdef CONFIG_HKIP_SELINUX_PROT
+ 	for (i = 0; i < h->size; i++) {
+ 		cur = h->htable[i];
+@@ -131,6 +143,9 @@
+ 	int ret;
+ 	struct hashtab_node *cur;
+ 	struct hashtab *h = *hp;
++
++	if (!h)
++		return 0;
+ 
+ 	for (i = 0; i < h->size; i++) {
+ 		cur = h->htable[i];

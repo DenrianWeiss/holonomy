@@ -1,0 +1,149 @@
+--- a/crypto/asymmetric_keys/public_key.c
++++ b/crypto/asymmetric_keys/public_key.c
+@@ -18,6 +18,7 @@
+ #include <linux/module.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/string.h>
+ 
+ MODULE_DESCRIPTION("In-software asymmetric public-key subtype");
+@@ -374,13 +375,79 @@
+ }
+ 
+ /*
++ * liblinux has a fixed, built-in software ECDSA provider. Keep a bounded
++ * pool of idle public verification transforms. A checkout transfers sole
++ * ownership; no crypto operation or allocation runs under the pool lock.
++ * Only the public key setup is reused. The signature and digest, certificate
++ * policy, revocation and trust checks are processed afresh on every call.
++ */
++struct fl_verify_slot {
++	struct crypto_sig *tfm;
++	char alg[CRYPTO_MAX_ALG_NAME];
++	u32 keylen, packed_len;
++	u8 packed[192];
++};
++
++static DEFINE_SPINLOCK(fl_verify_lock);
++static struct fl_verify_slot fl_verify_pool[32];
++static unsigned int fl_verify_next;
++
++static struct crypto_sig *fl_verify_take(const char *alg, const void *packed,
++					 u32 keylen, u32 len)
++{
++	struct crypto_sig *tfm = NULL;
++	unsigned int i;
++
++	spin_lock(&fl_verify_lock);
++	for (i = 0; i < ARRAY_SIZE(fl_verify_pool); ++i) {
++		struct fl_verify_slot *slot = &fl_verify_pool[i];
++
++		if (slot->tfm && slot->keylen == keylen && slot->packed_len == len &&
++		    !strcmp(slot->alg, alg) && !memcmp(slot->packed, packed, len)) {
++			tfm = slot->tfm;
++			slot->tfm = NULL;
++			break;
++		}
++	}
++	spin_unlock(&fl_verify_lock);
++	return tfm;
++}
++
++static void fl_verify_put(struct crypto_sig *tfm, const char *alg,
++			  const void *packed, u32 keylen, u32 len)
++{
++	struct crypto_sig *old;
++	struct fl_verify_slot *slot;
++	unsigned int i;
++
++	spin_lock(&fl_verify_lock);
++	for (i = 0; i < ARRAY_SIZE(fl_verify_pool); ++i)
++		if (!fl_verify_pool[i].tfm)
++			break;
++	if (i == ARRAY_SIZE(fl_verify_pool))
++		i = fl_verify_next++ % ARRAY_SIZE(fl_verify_pool);
++	slot = &fl_verify_pool[i];
++	old = slot->tfm;
++	slot->tfm = tfm;
++	slot->keylen = keylen;
++	slot->packed_len = len;
++	strcpy(slot->alg, alg);
++	memcpy(slot->packed, packed, len);
++	spin_unlock(&fl_verify_lock);
++	if (old)
++		crypto_free_sig(old);
++}
++
++/*
+  * Verify a signature using a public key.
+  */
+ int public_key_verify_signature(const struct public_key *pkey,
+ 				const struct public_key_signature *sig)
+ {
+ 	char alg_name[CRYPTO_MAX_ALG_NAME];
+-	struct crypto_sig *tfm;
++	struct crypto_sig *tfm = NULL;
++	size_t packed_len;
++	bool poolable;
+ 	char *key, *ptr;
+ 	bool issig;
+ 	int ret;
+@@ -412,16 +479,12 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	tfm = crypto_alloc_sig(alg_name, 0, 0);
+-	if (IS_ERR(tfm))
+-		return PTR_ERR(tfm);
+-
+-	key = kmalloc(pkey->keylen + sizeof(u32) * 2 + pkey->paramlen,
+-		      GFP_KERNEL);
+-	if (!key) {
+-		ret = -ENOMEM;
+-		goto error_free_tfm;
+-	}
++	packed_len = (size_t)pkey->keylen + sizeof(u32) * 2 + pkey->paramlen;
++	poolable = !pkey->key_is_private && !strncmp(alg_name, "ecdsa-nist-", 11) &&
++		   packed_len <= sizeof(fl_verify_pool[0].packed);
++	key = kmalloc(packed_len, GFP_KERNEL);
++	if (!key)
++		return -ENOMEM;
+ 
+ 	memcpy(key, pkey->key, pkey->keylen);
+ 	ptr = key + pkey->keylen;
+@@ -429,6 +492,15 @@
+ 	ptr = pkey_pack_u32(ptr, pkey->paramlen);
+ 	memcpy(ptr, pkey->params, pkey->paramlen);
+ 
++	if (poolable)
++		tfm = fl_verify_take(alg_name, key, pkey->keylen, packed_len);
++	if (tfm)
++		goto verify;
++	tfm = crypto_alloc_sig(alg_name, 0, 0);
++	if (IS_ERR(tfm)) {
++		kfree_sensitive(key);
++		return PTR_ERR(tfm);
++	}
+ 	if (pkey->key_is_private)
+ 		ret = crypto_sig_set_privkey(tfm, key, pkey->keylen);
+ 	else
+@@ -436,13 +508,16 @@
+ 	if (ret)
+ 		goto error_free_key;
+ 
++verify:
+ 	ret = crypto_sig_verify(tfm, sig->s, sig->s_size,
+ 				sig->digest, sig->digest_size);
+ 
+ error_free_key:
++	if (!ret && poolable)
++		fl_verify_put(tfm, alg_name, key, pkey->keylen, packed_len);
++	else
++		crypto_free_sig(tfm);
+ 	kfree_sensitive(key);
+-error_free_tfm:
+-	crypto_free_sig(tfm);
+ 	pr_devel("<==%s() = %d\n", __func__, ret);
+ 	if (WARN_ON_ONCE(ret > 0))
+ 		ret = -EINVAL;

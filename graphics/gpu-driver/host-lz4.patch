@@ -1,0 +1,76 @@
+--- a/vtest/meson.build
++++ b/vtest/meson.build
+@@ -44,6 +44,7 @@
+    mesa_dep,
+    rt_dep,
+    cc.find_library('z', required: true),
++   dependency('liblz4'),
+ ]
+ 
+ if with_tracing == 'percetto'
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -34,6 +34,7 @@
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <zlib.h>
++#include <lz4.h>
+ #include <c11/threads.h>
+ 
+ #include "virgl_hw.h"
+@@ -155,6 +156,7 @@
+    char *debug_name;
+    bool zlib_readback;
+    unsigned zlib_transfers;
++   bool lz4;
+    bool zlib_upload;
+    unsigned zlib_uploads;
+ 
+@@ -776,8 +778,11 @@
+ 
+    ctx->debug_name = vtestname;
+    const char *enabled = getenv("FL_VTEST_ZLIB");
+-   bool duplex = enabled && !strcmp(enabled, "2");
+-   ctx->zlib_upload = duplex && !strcmp(vtestname, "fl-rs-zlib2-v0");
++   bool duplex = enabled && (!strcmp(enabled, "2") || !strcmp(enabled, "3"));
++   ctx->lz4 = enabled && !strcmp(enabled, "3") && !strcmp(vtestname, "fl-rs-lz4-v0");
++   if (ctx->lz4)
++      fprintf(stderr, "FL_VTEST_CODEC lz4\n");
++   ctx->zlib_upload = ctx->lz4 || (duplex && !strcmp(vtestname, "fl-rs-zlib2-v0"));
+    ctx->zlib_readback = ctx->zlib_upload ||
+       ((duplex || (enabled && !strcmp(enabled, "1"))) && !strcmp(vtestname, "fl-rs-zlib-v0"));
+    ctx->zlib_uploads = 0;
+@@ -1596,7 +1601,14 @@
+       return -EOVERFLOW;
+    uint8_t *packet = malloc(4 + size);
+    uLongf n = size;
+-   if (packet && compress2(packet + 4, &n, data, size, 1) == Z_OK && n < size) {
++   bool compressed = false;
++   if (packet && ctx->lz4) {
++      n = LZ4_compress_default(data, (char *)packet + 4, size, size);
++      compressed = n > 0;
++   } else if (packet) {
++      compressed = compress2(packet + 4, &n, data, size, 1) == Z_OK;
++   }
++   if (compressed && n < size) {
+       for (unsigned i = 0; i < 4; ++i)
+          packet[i] = (uint8_t)(n >> (8 * i));
+       ret = vtest_block_write(ctx->out_fd, packet, (int)n + 4);
+@@ -1695,8 +1707,15 @@
+       int read_bytes = ctx->input->read(ctx->input, packet, (int)n);
+       uLongf output = size;
+       uLong input = n;
+-      int status = read_bytes == (int)n ?
+-         uncompress2(data, &output, packet, &input) : Z_BUF_ERROR;
++      int status = Z_BUF_ERROR;
++      if (read_bytes == (int)n) {
++         if (ctx->lz4) {
++            if (LZ4_decompress_safe((const char *)packet, data, n, size) == (int)size)
++               status = Z_OK;
++         } else {
++            status = uncompress2(data, &output, packet, &input);
++         }
++      }
+       free(packet);
+       if (status != Z_OK || output != size || input != n)
+          return -EINVAL;

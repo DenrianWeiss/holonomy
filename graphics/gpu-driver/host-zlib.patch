@@ -1,0 +1,113 @@
+--- a/vtest/meson.build
++++ b/vtest/meson.build
+@@ -43,6 +43,7 @@
+    drm_uapi_dep,
+    mesa_dep,
+    rt_dep,
++   cc.find_library('z', required: true),
+ ]
+ 
+ if with_tracing == 'percetto'
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -33,6 +33,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <zlib.h>
+ #include <c11/threads.h>
+ 
+ #include "virgl_hw.h"
+@@ -152,6 +153,8 @@
+    int out_fd;
+ 
+    char *debug_name;
++   bool zlib_readback;
++   unsigned zlib_transfers;
+ 
+    unsigned protocol_version;
+    unsigned capset_id;
+@@ -770,6 +773,10 @@
+    }
+ 
+    ctx->debug_name = vtestname;
++   const char *enabled = getenv("FL_VTEST_ZLIB");
++   ctx->zlib_readback = enabled && !strcmp(enabled, "1") &&
++                        !strcmp(vtestname, "fl-rs-zlib-v0");
++   ctx->zlib_transfers = 0;
+ 
+    list_addtail(&ctx->head, &renderer.active_contexts);
+    *out_ctx = ctx;
+@@ -1570,6 +1577,35 @@
+    args->offset = thdr_buf[VCMD_TRANSFER2_OFFSET];
+ 
+    return 0;
++}
++
++/* Private v0 extension for byte streams. GET has no response header.
++ * A zero little-endian length announces an original-size raw payload.
++ * Bound scratch space by the original size and avoid a second write for
++ * compressed frames. All other protocol messages stay byte-compatible. */
++static int vtest_zlib_get(struct vtest_context *ctx, void *data, uint32_t size)
++{
++   uint8_t raw[4] = {0};
++   int ret;
++   if (size > INT_MAX - 4)
++      return -EOVERFLOW;
++   uint8_t *packet = malloc(4 + size);
++   uLongf n = size;
++   if (packet && compress2(packet + 4, &n, data, size, 1) == Z_OK && n < size) {
++      for (unsigned i = 0; i < 4; ++i)
++         packet[i] = (uint8_t)(n >> (8 * i));
++      ret = vtest_block_write(ctx->out_fd, packet, (int)n + 4);
++   } else {
++      n = 0;
++      ret = vtest_block_write(ctx->out_fd, raw, 4);
++      if (ret == 4)
++         ret = vtest_block_write(ctx->out_fd, data, (int)size);
++   }
++   free(packet);
++   if (ret > 0 && ++ctx->zlib_transfers <= 4)
++      fprintf(stderr, "FL_VTEST_GET n=%u bytes=%u compressed=%lu\n",
++              ctx->zlib_transfers, size, (unsigned long)n);
++   return ret;
+ }
+ 
+ static int vtest_transfer_get_internal(struct vtest_context *ctx,
+@@ -1580,6 +1616,7 @@
+    struct vtest_resource *res;
+    struct iovec data_iov;
+    int ret = 0;
++   bool encode = !ctx->protocol_version && ctx->zlib_readback;
+ 
+    res = util_hash_table_get(ctx->resource_table,
+                              intptr_to_pointer(args->handle));
+@@ -1589,7 +1626,7 @@
+ 
+    if (data_size) {
+       data_iov.iov_len = data_size;
+-      data_iov.iov_base = malloc(data_size);
++      data_iov.iov_base = encode ? calloc(1, data_size) : malloc(data_size);
+       if (!data_iov.iov_base) {
+          return -ENOMEM;
+       }
+@@ -1611,13 +1648,18 @@
+                                              data_size ? 1 : 0);
+       if (ret) {
+          report_failed_call("virgl_renderer_transfer_read_iov", ret);
++         if (encode && data_size) {
++            free(data_iov.iov_base);
++            return -EIO;
++         }
+       }
+    } else if (data_size) {
+       memset(data_iov.iov_base, 0, data_iov.iov_len);
+    }
+ 
+    if (data_size) {
+-      ret = vtest_block_write(ctx->out_fd, data_iov.iov_base, data_iov.iov_len);
++      ret = encode ? vtest_zlib_get(ctx, data_iov.iov_base, data_size)
++                   : vtest_block_write(ctx->out_fd, data_iov.iov_base, data_iov.iov_len);
+       if (ret > 0)
+          ret = 0;
+ 

@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+// The liblinux guest address space. This is not the Zircon board DT.
+/ {
+    compatible = "libflinux,qemu-guest";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    chosen { bootargs = ""; };
+    memory@f8000000 {
+        device_type = "memory";
+        reg = <0 0xf8000000 0 0x28000000>;
+    };
+    dma-heaps {
+        compatible = "mm,dmabuf_heap";
+        system_heap {
+            system {
+                heap-name = "system_heap";
+                heap-align = <4096>;
+            };
+        };
+    };
+};
