@@ -17,6 +17,9 @@ export VIRGL_LOG_LEVEL=${VIRGL_LOG_LEVEL:-info}
 server=build/vtest/virgl_test_server
 case ${FL_VTEST_ZLIB:-0} in
     1) server=build-zlib/vtest/virgl_test_server ;;
+    6) server=build-sparse/vtest/virgl_test_server ;;
+    5) server=build-duplex/vtest/virgl_test_server ;;
+    4) server=build-delta/vtest/virgl_test_server ;;
     3) server=build-lz4/vtest/virgl_test_server ;;
     2) server=build-zlib2/vtest/virgl_test_server ;;
 esac

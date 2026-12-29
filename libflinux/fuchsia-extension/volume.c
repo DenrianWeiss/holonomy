@@ -36,6 +36,7 @@ _Static_assert(offsetof(struct buffer, data) == 0x28, "Huawei arm64 buffer_head"
 static int mounted, proc_ready;
 static struct handle *secure_disk;
 static struct fl_utsname uts;
+#include "proc-platform.inc"
 static void snapshot_uts(void *kernel) {
     // In Huawei 6.6, struct uts_namespace starts with new_utsname.
     // Resolve only the public prefix. Never copy namespace internals or
@@ -52,8 +53,10 @@ static void snapshot_uts(void *kernel) {
         memcpy((char *)&result + off, p + off, n);
     }
     if (!strcmp(result.sysname, "Linux") && !strcmp(result.machine, "aarch64") &&
-        result.release[0] && result.version[0])
+        result.release[0] && result.version[0]) {
         uts = result;
+        set_zircon_version(zx_system_get_version_string().c_str);
+    }
 }
 static void *identity_map;
 static const unsigned supervisor_sid = 1;
@@ -438,7 +441,6 @@ static int load_dev_root(void);
 extern const unsigned char fl_secure_start[], fl_secure_end[];
 #endif
 #include "proc-boot.inc"
-#include "proc-platform.inc"
 static int private_mounted;
 #include "volume-crypt.inc"
 static int (*fscrypt_read_policy)(void *, void *);

@@ -50,6 +50,9 @@ long guest_cmdline(void *out, size_t count, size_t offset) {
 #define FL_MLOCK_LIMIT (8UL << 20)
 static struct fl_mlock_budget locked = {.limit = FL_MLOCK_LIMIT};
 static int pid = 1;
+static int pidns_root;
+unsigned fl_netns_id(void) { return fl_session_netns(); }
+int fl_private_netns(void) { return fl_netns_id() != 0; }
 #include "task-limits.inc"
 #include "rusage.inc"
 // Unlike credentials, no_new_privs is per guest task and irreversible. The
@@ -151,7 +154,7 @@ struct snapshot {
     uint64_t mask;
     unsigned long affinity;
     unsigned barrier;
-    uintptr_t block_page, clear_tid;
+    uintptr_t block_page, clear_tid, set_tid;
     struct fl_altstack alternate;
     uint64_t limits[R_COUNT][2];
     unsigned count, dirs, pair_fds, pty_fds, extra_fds, anon_fds;
@@ -176,7 +179,7 @@ static int new_stack(void) {
     stack_floor = mapping;
     return 0;
 }
-static uintptr_t fork_clear_tid;
+static uintptr_t fork_clear_tid, fork_set_tid;
 static int snapshot_guest(int next_pid, zx_handle_t *snapshot_handle, zx_handle_t channel, struct image init, struct image ld,
                           zx_restricted_state_t *state, struct simd *fp, uintptr_t child_sp,
                           uint32_t clone_flags) {
@@ -218,6 +221,7 @@ static int snapshot_guest(int next_pid, zx_handle_t *snapshot_handle, zx_handle_
         snap.regs.sp = child_sp;
     if (clone_flags & FL_CLONE_SETTLS)
         snap.regs.tpidr_el0 = state->x[3];
+    snap.set_tid = clone_flags & FL_CLONE_CHILD_SETTID ? state->x[4] : 0;
     snap.clear_tid = clone_flags & FL_CLONE_CHILD_CLEARTID ? (uintptr_t)state->x[4] : 0;
     zx_handle_t regions[] = {init.region, ld.region, guest_arena(), stack_region, guest_low_arena()};
     const size_t header = sizeof snap;
@@ -763,6 +767,10 @@ static int restore_guest_inner(zx_handle_t v, struct image *init, struct image *
     memcpy(limits, snap.limits, sizeof limits);
     fl_mlock_limit(&locked, limits[R_MEMLOCK][0]);
     pid = snap.pid;
+    pidns_root = fl_pidns_root();
+    fork_set_tid = snap.set_tid;
+    if (pidns_root || fl_private_netns())
+        LOG("FL_NS_CHILD pid=%d inner=%d root=%d net=%u\n", pid, fl_pidns_inner(pid), pidns_root, fl_netns_id());
     TRY(filter_restore(v, snap.dir_offset, &snap.filter));
     pgid = snap.pgid;
     session_id = snap.session_id;
@@ -821,6 +829,11 @@ static long clone_guest(struct image init, struct image ld, zx_restricted_state_
     // posix_spawn synchronizes its parent through its CLOEXEC pipe. Legacy
     // clone masks flags to the low 32 bits.
     uint32_t flags = (uint32_t)state->x[0];
+    if (flags & FL_CLONE_NS_MASK) {
+        LOG("FL_NS_CLONE pid=%d flags=%x admin=%d\n", pid, flags, guest_mount_capable());
+        if (!guest_mount_capable())
+            return -EPERM;
+    }
     if (!fl_clone_process_flags_valid(flags))
         return -22;
     // AppSpawn supplies a per-process fork ceiling. Unreaped children
@@ -837,7 +850,7 @@ static long clone_guest(struct image init, struct image ld, zx_restricted_state_
     }
     zx_time_t spawn_start = exe_path && !strcmp(exe_path, "/system/bin/appspawn")
                                 ? zx_clock_get_monotonic() : 0;
-    int next_pid = fl_session_reserve();
+    int next_pid = fl_session_reserve_ns(!!(flags & FL_CLONE_NEWPID), !!(flags & FL_CLONE_NEWNET));
     if (next_pid < 0) {
         zx_handle_close(tx);
         zx_handle_close(rx);
@@ -852,22 +865,13 @@ static long clone_guest(struct image init, struct image ld, zx_restricted_state_
         zx_handle_close(v);
         return rc;
     }
-    // Write ptid/ctid before snapshotting so parent memory and the child's
-    // snapshot both hold the child pid, matching Linux copy_process ordering.
-    int child_tid = next_pid;
-    if (((flags & FL_CLONE_PARENT_SETTID) &&
-         __arch_copy_to_user((void *)state->x[2], &child_tid, sizeof child_tid)) ||
-        ((flags & FL_CLONE_CHILD_SETTID) &&
-         __arch_copy_to_user((void *)state->x[4], &child_tid, sizeof child_tid))) {
-        task_remove(next_pid);
-        fl_session_reap(next_pid, fl_session_generation(next_pid));
-        zx_handle_close(tx);
-        zx_handle_close(rx);
-        zx_handle_close(v);
-        return -14;
-    }
     zx_time_t snap_t0 = zx_clock_get_monotonic();
-    rc = snapshot_guest(next_pid, &v, tx, init, ld, state, fp, (uintptr_t)state->x[1], flags);
+    int hold_error = fork_hold_peers();
+    rc = hold_error;
+    if (!rc) {
+        rc = snapshot_guest(next_pid, &v, tx, init, ld, state, fp, (uintptr_t)state->x[1], flags);
+        fork_release_peers();
+    }
     zx_time_t snap_t1 = zx_clock_get_monotonic();
     if (rc)
         sb_preexec_fail("fork-snapshot", rc, "clone_guest");
@@ -915,8 +919,12 @@ static long clone_guest(struct image init, struct image ld, zx_restricted_state_
         sb_preexec_fail("fork-launch", rc, "launch_fork");
         task_remove(next_pid);
         fl_session_reap(next_pid, fl_session_generation(next_pid));
-        return -12;
+        return hold_error ? hold_error : -12;
     }
+    // kernel_clone publishes parent_tid after copying the mm. Never
+    // dirty the child's private copy or publish a failed launch.
+    if (flags & FL_CLONE_PARENT_SETTID)
+        (void)__arch_copy_to_user((void *)state->x[2], &next_pid, sizeof next_pid);
     if (fl_session_generation(next_pid) >= FL_PID_LIMIT)
         LOG("FL_PID_REUSE parent=%d child=%d generation=%u\n", pid, next_pid,
             fl_session_generation(next_pid));

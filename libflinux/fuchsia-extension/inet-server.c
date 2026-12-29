@@ -58,7 +58,8 @@ struct kapi {
     int (*dev_open)(void *, void *);
     int (*dev_ioctl)(void *, unsigned int, void *, void *, bool *);
     int (*dev_ifconf)(void *, void *);
-    void *init_net;
+    void *init_net, *init_user_ns;
+    void *(*copy_net_ns)(unsigned long, void *, void *);
 };
 
 static struct kapi k;
@@ -72,7 +73,7 @@ struct deferred {
 };
 
 struct islot {
-    void *sock, *file, *ops;
+    void *sock, *file, *ops, *net;
     zx_handle_t ch_srv, ev_srv;
     struct deferred *def_head, *def_tail;
     unsigned ndef, signals;
@@ -83,6 +84,7 @@ struct new_item {
     struct new_item *next;
     zx_handle_t ch_srv, ev_srv;
     int32_t family, type, protocol;
+    unsigned netns;
     uint64_t eff_caps;
 };
 
@@ -103,6 +105,8 @@ static pthread_once_t lo_once = PTHREAD_ONCE_INIT;
 static inline int is_err_ptr(const void *p) {
     return (uintptr_t)p >= (uintptr_t)-4095L;
 }
+
+#include "inet-netns.inc"
 
 static ops_poll_fn slot_poll_fn(const struct islot *s) {
     ops_poll_fn fn = NULL;
@@ -163,7 +167,7 @@ static void slot_destroy(struct iworker *w, struct islot *s) {
     s->def_tail = NULL;
     s->signals = s->ndef = 0;
     void *file = s->file;
-    s->file = s->sock = s->ops = NULL;
+    s->file = s->sock = s->ops = s->net = NULL;
     s->family = s->protocol = s->sock_type = 0;
     // Aliases always belong to this worker. Drop the kernel file once.
     for (unsigned i = 0; file && i < INET_SLOTS_PER_KTHREAD; ++i)
@@ -330,6 +334,7 @@ static int run_once_body(struct iworker *w, struct islot *s, const struct inet_r
         alias->sock = s->sock;
         alias->file = s->file;
         alias->ops = s->ops;
+        alias->net = s->net;
         alias->family = s->family;
         alias->protocol = s->protocol;
         alias->sock_type = s->sock_type;
@@ -374,6 +379,7 @@ static int run_once_body(struct iworker *w, struct islot *s, const struct inet_r
         ns->sock = newsock;
         ns->file = nfile;
         ns->ops = *(void **)((char *)newsock + INET_SOCK_OPS_OFF);
+        ns->net = s->net;
         ns->family = s->family;
         ns->protocol = s->protocol;
         ns->sock_type = s->sock_type;
@@ -550,7 +556,7 @@ static int run_once_body(struct iworker *w, struct islot *s, const struct inet_r
             }
             struct inet_ifconf conf = {.len = (int)r->data_len,
                                        .buffer = r->aux ? (uintptr_t)list : 0};
-            rep->result = k.dev_ifconf(k.init_net, &conf);
+            rep->result = k.dev_ifconf(s->net, &conf);
             if (!rep->result) {
                 rep->out_len = conf.len;
                 if (conf.len < 0 || (r->aux && (unsigned)conf.len > r->data_len))
@@ -576,7 +582,7 @@ static int run_once_body(struct iworker *w, struct islot *s, const struct inet_r
             // buffer, data is only used by commands outside this inline set.
             // Kernel CAP_NET_ADMIN checks run under the caller's caps in run_once.
             bool need_copyout = true;
-            irc = k.dev_ioctl(k.init_net, r->cmd, abuf, NULL, &need_copyout);
+            irc = k.dev_ioctl(s->net, r->cmd, abuf, NULL, &need_copyout);
             if (irc == -515) // -ENOIOCTLCMD
                 irc = -INET_ENOTTY;
             copyout_ok = need_copyout;
@@ -827,7 +833,7 @@ static void process_message(struct iworker *w, struct islot *s, uint32_t bytes,
 
 static void process_new(struct iworker *w, struct new_item *it) {
     struct islot *s = find_free_slot(w, NULL);
-    void *sock = NULL, *file = NULL;
+    void *sock = NULL, *file = NULL, *net = NULL;
     int rc;
     // Keep unused workers asleep without per-thread message allocations.
     if (!w->qbuf) w->qbuf = malloc(INET_QBUF_SIZE);
@@ -840,11 +846,13 @@ static void process_new(struct iworker *w, struct new_item *it) {
     else {
         rc = inet_open_check(it->family, it->type, it->eff_caps);
         if (!rc)
+            rc = inet_socket_net(it->netns, &net);
+        if (!rc)
             rc = fl_caps_domain(INET_CAP_DOMAIN_SID, INET_CAP_DOMAIN_MASK);
         if (!rc)
             rc = fl_caps_enter(INET_CAP_DOMAIN_SID, it->eff_caps & INET_CAP_DOMAIN_MASK);
         if (!rc) {
-            rc = k.sock_create_kern(k.init_net, it->family, it->type, it->protocol, &sock);
+            rc = k.sock_create_kern(net, it->family, it->type, it->protocol, &sock);
             fl_caps_leave();
         }
         if (rc == 0) {
@@ -863,6 +871,7 @@ static void process_new(struct iworker *w, struct new_item *it) {
         s->ops = *(void **)((char *)sock + INET_SOCK_OPS_OFF);
         s->ch_srv = it->ch_srv;
         s->ev_srv = it->ev_srv;
+        s->net = net;
         s->family = it->family;
         s->protocol = it->protocol;
         s->sock_type = it->type & 15;
@@ -1050,6 +1059,7 @@ static void *control_main(void *arg) {
             it->family = req.family;
             it->type = req.type;
             it->protocol = req.protocol;
+            it->netns = req.netns;
             it->eff_caps = req.eff_caps;
             // Spread the common case across four workers. Keep the remaining
             // workers parked until capacity requires them.
@@ -1121,6 +1131,8 @@ static int resolve_symbols(void) {
     k.dev_ioctl = dlsym(core, "dev_ioctl");
     k.dev_ifconf = dlsym(core, "dev_ifconf");
     k.init_net = dlsym(core, "init_net");
+    k.copy_net_ns = dlsym(core, "copy_net_ns");
+    k.init_user_ns = dlsym(core, "init_user_ns");
     if (!k.kernel_thread || !k.sock_create_kern || !k.sock_alloc_file ||
         !k.bind || !k.connect || !k.listen || !k.accept || !k.sendmsg ||
         !k.recvmsg || !k.setsockopt || !k.getsockopt || !k.getsockname ||

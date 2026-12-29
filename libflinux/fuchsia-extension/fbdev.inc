@@ -80,6 +80,7 @@ static int fb_present_linear(uintptr_t arg, int virtual_fb) {
     int copy_rc = fb_copy_linear(buffer->vmo, layer->stride, swap, frame.index);
     // The online DKMD command is write-only. The release fence returned
     // by CREATE_FENCE completes here because scanout owns a private copy.
+#ifdef FL_CORE_IMAGES
     if (!copy_rc && !virtual_fb && frame.cmdlist) {
         int released = cmdlist_present_release(frame.scene, frame.cmdlist);
         static unsigned completed;
@@ -91,6 +92,7 @@ static int fb_present_linear(uintptr_t arg, int virtual_fb) {
             zx_debug_write(line, strlen(line));
         }
     }
+#endif
     if (fence >= 0)
         fl_fence_present_end(fence, !copy_rc);
     if (copy_rc)

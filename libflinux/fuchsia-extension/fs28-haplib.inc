@@ -46,8 +46,8 @@ static const struct fl_haplib_archive fl_haplib_archives[] = {
     {"/system/app/AiDataService/datamemory-default-signed.hsp", "com.huawei.hmos.aidataservice", "datamemory", NULL, 0, 0},
     {"/system/app/AiDataService/networkmanager-default-signed.hsp", "com.huawei.hmos.aidataservice", "networkmanager", NULL, 0, 0},
     {"/system/app/AppCalendar/phone-default-signed.hap", "com.huawei.hmos.calendar", "phone", NULL, 0, 0},
-    {"/system/app/ArkWebCore/ArkWebCore.hap", "com.huawei.hmos.arkwebcore", "entry", NULL, 0, 0},
-    {"/system/app/ArkWebCore/ArkWebCoreEx.hap", "com.huawei.hmos.arkwebcore", "feature", NULL, 0, 0},
+    {"/system/app/ArkWebCore/ArkWebCore.hap", "com.huawei.hmos.arkwebcore", "entry", NULL, 0x0b39f073u, 0},
+    {"/system/app/ArkWebCore/ArkWebCoreEx.hap", "com.huawei.hmos.arkwebcore", "feature", NULL, 0x74786242u, 0},
     {"/system/app/FusionSearchService/core-default-release-signed.hap", "com.ohos.FusionSearch", "core", NULL, 0, 0},
     {"/system/app/FusionSearchService/core_workers-default-release-signed.hap", "com.ohos.FusionSearch", "core_workers", NULL, 0, 0},
     {"/system/app/FusionSearchService/fscommon-default-release-signed.hsp", "com.ohos.FusionSearch", "fscommon", NULL, 0, 0},
@@ -70,6 +70,22 @@ static const struct fl_haplib_archive fl_haplib_archives[] = {
     {"/system/app/shared_bundles/HarmonyOSPreloadComponent/HarmonyOSPreloadComponent.hsp", "com.huawei.hms.hpc", "HarmonyOSPreloadComponent", "v70000320", 0x22497e29u, 1},
     {"/system/app/shared_bundles/PhotoBrowser/PhotoBrowser.hsp", "com.huawei.hmos.photobrowser", "browserlibrary", "v70000688", 0x8755a268u, 1},
     {"/system/app/shared_bundles/UnifiedMediaService/UnifiedMediaServiceCore.hsp", "com.huawei.hmsapp.unifiedmediaservice", "UnifiedMediaServiceCore", "v10001300", 0x3c6e16a7u, 1},
+    {"/system/app/PhoneClone/PCClone.hap", "com.huawei.hmos.dataclone", "pc", NULL, 0x961e658au, 0},
+    {"/system/app/Browser/HuaweiBrowser.hap", "com.huawei.hmos.browser", "entry", NULL, 0x5d8ee669u, 0},
+    {"/sys_prod/app/HwAIEngine/hms-core-ml-coBackboneService-signed.hap", "com.huawei.hmsapp.hiai", "coBackboneService", NULL, 0x8158ef32u, 0},
+    {"/system/app/AILifeSvc/entry-default-signed.hap", "com.huawei.hmos.ailifesvc", "entry", NULL, 0x7a7782d5u, 0},
+    {"/system/app/AILifeSvc/oneStep-default-signed.hsp", "com.huawei.hmos.ailifesvc", "oneStep", NULL, 0xab2bbcc1u, 0},
+    {"/system/app/GameService/GameService.hap", "com.huawei.hms.gameservice", "gameservice", NULL, 0xab2f2e68u, 0},
+    {"/system/app/HiShell/HiShell.hap", "com.huawei.hmos.hishell", "entry", NULL, 0x108fecb5u, 0},
+    {"/system/app/HmCloudDrive/HmCloudDrive.hap", "com.huawei.hmos.clouddrive", "phone", NULL, 0x2a5efe0fu, 0},
+    {"/system/app/Restores/restores.hap", "com.huawei.hmos.restores", "pc_restores", NULL, 0x1e0c56e9u, 0},
+    {"/system/app/SuperDevice/ServiceCollaboration-default-signed.hap", "com.huawei.hmos.superdevice", "ServiceCollaboration", NULL, 0x6416f74du, 0},
+    {"/system/app/ArkWebCoreLegacy/ArkWebCoreLegacy.hap", "com.huawei.hmos.arkwebcorelegacy", "entry", NULL, 0x925742aeu, 0},
+    {"/system/app/Settings/Settings.hap", "com.huawei.hmos.settings", "pc_settings", NULL, 0xd3bf1adau, 0},
+    {"/system/app/Push/PushService.hap", "com.huawei.hms.pushservice", "PushService", NULL, 0x3e58cc20u, 0},
+    {"/system/app/QuickGameEngine/@hms-minigame+runtime-signed.hsp", "com.huawei.hmsapp.litegamelauncher", "runtime", NULL, 0x529d5883u, 0},
+    {"/system/app/QuickGameEngine/QGEngine-Launcher-rom-release.hap", "com.huawei.hmsapp.litegamelauncher", "entry", NULL, 0x671972ffu, 0},
+    {"/system/app/QuickGameEngine/QGEngine-Launcher1-rom-release.hap", "com.huawei.hmsapp.litegamelauncher", "entry1", NULL, 0x5f4b8057u, 0},
 };
 #define FL_HAPLIB_ARCHIVE_COUNT (sizeof fl_haplib_archives / sizeof fl_haplib_archives[0])
 
@@ -106,7 +122,20 @@ static int fl_haplib_path_base(const char *path, char out_base[96]) {
     if (!slash || slash == path)
         return 0;
     size_t blen = strlen(slash + 1);
-    if (blen < 4 || blen > 95 || strcmp(slash + 1 + blen - 3, ".so"))
+    if (blen < 4 || blen > 95)
+        return 0;
+    // A DT_NEEDED SONAME may include a numeric ABI suffix (e.g.
+    // libminizip.so.1). Validate the suffix but keep the exact member name.
+    const char *base = slash + 1;
+    size_t end = blen;
+    while (end && base[end - 1] >= '0' && base[end - 1] <= '9') {
+        do {
+            --end;
+        } while (end && base[end - 1] >= '0' && base[end - 1] <= '9');
+        if (!end || base[--end] != '.')
+            return 0;
+    }
+    if (end < 4 || memcmp(base + end - 3, ".so", 3))
         return 0;
     for (const char *p = slash + 1; *p; ++p)
         if (*p == '/' || *p == '\\')
@@ -121,14 +150,43 @@ static int fl_haplib_path_base(const char *path, char out_base[96]) {
     return 1;
 }
 
+// A web engine is mounted inside the caller's bundle. Never mix the
+// separately released legacy engine with the active core, even for libraries
+// with identical basenames.
+struct fl_web_root {
+    const char *bundle, *public_path, *sandbox;
+};
+static const struct fl_web_root fl_web_roots[] = {
+    {"com.huawei.hmos.arkwebcore", "/data/app/el1/bundle/public/com.huawei.hmos.arkwebcore",
+     "/data/storage/el1/bundle/arkwebcore"},
+    {"com.huawei.hmos.arkwebcorelegacy", "/data/app/el1/bundle/public/com.huawei.hmos.arkwebcorelegacy",
+     "/data/storage/el1/bundle/arkwebcorelegacy"},
+};
+#define FL_WEB_ROOTS (sizeof fl_web_roots / sizeof *fl_web_roots)
+
+static int fl_web_root_for(const char *path, int sandbox) {
+    for (unsigned i = 0; i < FL_WEB_ROOTS; ++i) {
+        const struct fl_web_root *r = &fl_web_roots[i];
+        const char *prefix = sandbox ? r->sandbox : r->public_path;
+        size_t n = strlen(prefix);
+        if (strncmp(path, prefix, n) || (path[n] && path[n] != '/'))
+            continue;
+        if (sandbox) {
+            struct guest_bind *m = covering_mount(prefix, 0);
+            if (m && !strcmp(m->target, prefix) && strcmp(m->source, r->public_path))
+                return -1;
+        }
+        return (int)i;
+    }
+    return -1;
+}
+
 // Resolve the package before looking in the cache. Same-soname libraries in
 // different HAPs frequently have different ABIs, including network-api.
 static int fl_haplib_archive_for(const char *path, int *exact, const char **resource) {
     static const char public_root[] = "/data/app/el1/bundle/public/";
     static const char bundle_root[] = "/data/storage/el1/bundle";
     static const char sandbox_root[] = "/mnt/sandbox/";
-    static const char ark_root[] = "/data/storage/el1/bundle/arkwebcore/";
-    static const char ark_bundle[] = "com.huawei.hmos.arkwebcore";
     const char *pkg, *suffix;
     *exact = 0;
     size_t length;
@@ -147,16 +205,13 @@ static int fl_haplib_archive_for(const char *path, int *exact, const char **reso
         if (strncmp(suffix, bundle_root, sizeof bundle_root - 1))
             return -1;
         suffix += sizeof bundle_root - 1;
-    } else if (!strncmp(path, ark_root, sizeof ark_root - 1)) {
-        // This nested mount belongs to the platform web engine, never
-        // to the calling app. An explicit alternate mount wins over ROM.
-        struct guest_bind *m = covering_mount("/data/storage/el1/bundle/arkwebcore", 0);
-        if (m && !strcmp(m->target, "/data/storage/el1/bundle/arkwebcore") &&
-            strcmp(m->source, "/data/app/el1/bundle/public/com.huawei.hmos.arkwebcore"))
+    } else if (!strncmp(path, "/data/storage/el1/bundle/arkwebcore", sizeof "/data/storage/el1/bundle/arkwebcore" - 1)) {
+        int id = fl_web_root_for(path, 1);
+        if (id < 0)
             return -1;
-        pkg = ark_bundle;
-        length = sizeof ark_bundle - 1;
-        suffix = path + sizeof ark_root - 2;
+        pkg = fl_web_roots[id].bundle;
+        length = strlen(pkg);
+        suffix = path + strlen(fl_web_roots[id].sandbox);
     } else if (!strncmp(path, bundle_root, sizeof bundle_root - 1)) {
         struct guest_bind *m = covering_mount(bundle_root, 0);
         if (!m || strncmp(m->source, public_root, sizeof public_root - 1))
@@ -221,8 +276,8 @@ struct fl_haplib_member {
 };
 
 // ROM images are trusted inputs. Fail closed on a changed module.json even
-// when a replacement HSP reuses the same path and member names.
-static int fl_hsp_matches(const struct file *hap, const struct fl_haplib_archive *arc) {
+// when a replacement package reuses the same path and member names.
+static int fl_manifest_matches(const struct file *hap, const struct fl_haplib_archive *arc) {
     struct fl_zip_member m;
     if (fl_zip_find(hap->data, hap->size, "module.json", &m) ||
         m.crc != arc->manifest_crc || !m.usize || m.usize > 65536)
@@ -241,7 +296,7 @@ static int fl_haplib_find(unsigned first, int exact, const char *base, struct fl
         if ((!exact && arc->version_only) || strcmp(arc->bundle, fl_haplib_archives[first].bundle))
             continue;
         const struct file *hap = lookup(arc->hap_path);
-        if (!hap || !hap->data || hap->size < 22 || (arc->version && !fl_hsp_matches(hap, arc)))
+        if (!hap || !hap->data || hap->size < 22 || ((arc->version || arc->manifest_crc) && !fl_manifest_matches(hap, arc)))
             continue;
         for (unsigned variant = 0; variant < 2; ++variant) {
             char member[160];
@@ -440,6 +495,17 @@ static const struct file *hap_lib_fallback(const char *path) {
 
 // A private mapping gets its own snapshot. The file backing itself is
 // never handed to the guest. Failed snapshots fall back to ordinary copy.
+int fl_haplib_mapping(const struct file *file, const char *path) {
+    char leaf[96];
+    if (!fl_haplib_path_base(path, leaf) || strstr(path, "/../") || strpbrk(path, "\r\n\t"))
+        return 0;
+    if (!file)
+        return 1; // Validate the name only when reading fork metadata.
+    uintptr_t addr = (uintptr_t)file;
+    return addr >= (uintptr_t)fl_haplib_nodes &&
+           addr < (uintptr_t)(fl_haplib_nodes + fl_haplib_node_used) &&
+           !((addr - (uintptr_t)fl_haplib_nodes) % sizeof(struct fl_haplib_node));
+}
 unsigned fl_haplib_snapshot(const struct file *file, size_t off, size_t len) {
     uintptr_t p = (uintptr_t)file;
     if (p < (uintptr_t)fl_haplib_nodes || p >= (uintptr_t)(fl_haplib_nodes + fl_haplib_node_used) ||

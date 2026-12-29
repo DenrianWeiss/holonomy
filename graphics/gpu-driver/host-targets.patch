@@ -1,0 +1,156 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -164,6 +164,9 @@
+    uint32_t previous_size;
+    struct {
+       uint8_t *pixels, *packet;
++      bool target_cache;
++      uint32_t target, clock, tag, key[3], age[3], length[3];
++      uint8_t *saved[3];
+       uint32_t size, count;
+       uint64_t send;
+    } readback;
+@@ -796,6 +799,14 @@
+    const char *enabled = getenv("FL_VTEST_ZLIB");
+    bool sparse = enabled && !strcmp(enabled, "6");
+    ctx->sparse = sparse && !strcmp(vtestname, "fl-rs-sparse-v0");
++   /* Optional capability after the NUL-terminated legacy client name. */
++   static const char history_name[] = "fl-rs-sparse-v0\0targets1";
++   const char *history = getenv("FL_VTEST_HISTORY");
++   ctx->readback.target_cache = ctx->sparse && length == sizeof(history_name) &&
++      !memcmp(vtestname, history_name, sizeof(history_name)) &&
++      (!history || strcmp(history, "0"));
++   if (ctx->readback.target_cache)
++      fprintf(stderr, "FL_TARGET_HISTORY slots=4\n");
+    bool cache = sparse || (enabled && !strcmp(enabled, "5"));
+    ctx->upload_cache = ctx->sparse || (cache && !strcmp(vtestname, "fl-rs-duplex-v0"));
+    bool delta = cache || (enabled && !strcmp(enabled, "4"));
+@@ -877,6 +888,8 @@
+    threadpool_fini(&ctx->drm_sync_wait_pool);
+ #endif
+ 
++   for (unsigned i = 0; i < 3; i++)
++      free(ctx->readback.saved[i]);
+    free(ctx->readback.pixels);
+    free(ctx->readback.packet);
+    free(ctx->previous);
+@@ -1628,6 +1641,69 @@
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+ }
+ 
++/* Slot zero is always the last decoded image. Bits 30:29 select
++ * the saved slot to exchange with zero before decoding this GET.
++ * Bit 28 requests XOR against the outgoing slot zero instead.
++ * Probes choose a predictor only. All differences remain lossless. */
++static unsigned target_score(const uint8_t *pixels, const uint8_t *base, uint32_t size)
++{
++   unsigned score = 0;
++   for (unsigned i = 0; i < 128; ++i) {
++      unsigned off = (size / 128) * i;
++      score += !memcmp(pixels + off, base + off, 16);
++   }
++   return score;
++}
++
++static void select_target(struct vtest_context *ctx, uint32_t target,
++                          const uint8_t *data, uint32_t size)
++{
++   ctx->readback.tag = 0;
++   if (!ctx->readback.target_cache)
++      return;
++   if (!ctx->previous || ctx->readback.target == target) {
++      ctx->readback.target = target;
++      return;
++   }
++   /* An identical client composition can directly reuse the last image.
++    * No replacement needed. vtest_zlib_get verifies the repeat. */
++   bool latest = ctx->previous_size == size;
++   if (latest && !memcmp(ctx->previous, data, size))
++      return;
++
++   unsigned slot = 0;
++   for (unsigned i = 0; i < 3; ++i) {
++      if (ctx->readback.key[i] == target) {
++         slot = i;
++         break;
++      }
++      if (ctx->readback.age[i] < ctx->readback.age[slot])
++         slot = i;
++   }
++   uint8_t *base = ctx->readback.saved[slot];
++   uint32_t length = ctx->readback.length[slot];
++   ctx->readback.tag = (slot + 1u) << 29;
++   if (latest && (!base || length != size ||
++       target_score(data, ctx->previous, size) > target_score(data, base, size))) {
++      if (length != size) {
++         free(base);
++         base = malloc(size);
++         length = base ? size : 0;
++      }
++      if (base) {
++         memcpy(base, ctx->previous, size);
++         ctx->readback.tag |= 0x10000000u;
++      }
++   }
++   ctx->readback.saved[slot] = ctx->previous;
++   ctx->readback.length[slot] = ctx->previous_size;
++   ctx->readback.key[slot] = ctx->readback.target;
++   ctx->readback.age[slot] = ++ctx->readback.clock;
++   ctx->readback.target = target;
++   ctx->previous = base;
++   ctx->previous_size = length;
++}
++
+ static int vtest_zlib_get(struct vtest_context *ctx, void *data, uint32_t size)
+ {
+    uint8_t raw[4] = {0};
+@@ -1642,12 +1718,14 @@
+     * must not evict the scanout. Bit 31 denotes XOR, length zero repeats. */
+    bool frame = ctx->delta && (size == 8294400 || size == 14745600);
+    uint32_t flag = 0;
++   uint32_t tag = cached ? ctx->readback.tag : 0;
++   raw[3] = (tag >> 24) & 0x60;
+    if (frame && ctx->previous_size == size && ctx->previous && packet) {
+       if (!memcmp(ctx->previous, data, size)) {
+          if (!cached)
+             free(packet);
+          ctx->readback.send = readback_us();
+-         raw[3] = 0x80;
++         raw[3] = 0x80 | (tag >> 24);
+          return vtest_block_write(ctx->out_fd, raw, 4);
+       }
+       for (uint32_t i = 0; i < size; ++i)
+@@ -1683,6 +1761,7 @@
+    if (cached)
+       ctx->readback.send = readback_us();
+    if (compressed && n < size) {
++      flag |= flag ? tag : (tag & 0x60000000u);
+       for (unsigned i = 0; i < 4; ++i)
+          packet[i] = (uint8_t)((n | flag) >> (8 * i));
+       ret = vtest_block_write(ctx->out_fd, packet, (int)n + 4);
+@@ -1771,6 +1850,8 @@
+ 
+    if (data_size) {
+       uint64_t ready = cached ? readback_us() : 0;
++      if (cached)
++         select_target(ctx, args->handle, data_iov.iov_base, data_size);
+       ret = encode ? vtest_zlib_get(ctx, data_iov.iov_base, data_size)
+                    : vtest_block_write(ctx->out_fd, data_iov.iov_base, data_iov.iov_len);
+       if (ret > 0)
+@@ -1787,10 +1868,16 @@
+          ctx->previous = data_iov.iov_base;
+          ctx->previous_size = data_size;
+          if (++ctx->readback.count <= 2048 && !ret)
++         {
++            if (ctx->readback.target_cache)
++               fprintf(stderr, "FL_TARGET n=%u id=%u slot=%u recent=%u\n",
++                       ctx->readback.count, args->handle, ctx->readback.tag >> 29,
++                       (ctx->readback.tag >> 28) & 1);
+             fprintf(stderr, "FL_READBACK n=%u gpu=%llu encode=%llu send=%llu\n",
+                     ctx->readback.count, (unsigned long long)(ready - begin),
+                     (unsigned long long)(ctx->readback.send - ready),
+                     (unsigned long long)(readback_us() - ctx->readback.send));
++         }
+       } else {
+          free(data_iov.iov_base);
+       }

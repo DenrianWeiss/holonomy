@@ -1,0 +1,86 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -157,7 +157,9 @@
+    bool zlib_readback;
+    unsigned zlib_transfers;
+    bool lz4;
+-   bool delta;
++   bool delta, upload_cache;
++   uint8_t *uploads[4];
++   uint32_t sizes[4], next_upload;
+    uint8_t *previous;
+    uint32_t previous_size;
+    bool zlib_upload;
+@@ -734,6 +736,9 @@
+    ctx->debug_name = NULL;
+    ctx->previous = NULL;
+    ctx->previous_size = 0;
++   memset(ctx->uploads, 0, sizeof(ctx->uploads));
++   memset(ctx->sizes, 0, sizeof(ctx->sizes));
++   ctx->next_upload = 0;
+    /* By default we support version 0 unless VCMD_PROTOCOL_VERSION is sent */
+    ctx->protocol_version = 0;
+    ctx->capset_id = 0;
+@@ -783,13 +788,15 @@
+ 
+    ctx->debug_name = vtestname;
+    const char *enabled = getenv("FL_VTEST_ZLIB");
+-   bool delta = enabled && !strcmp(enabled, "4");
++   bool cache = enabled && !strcmp(enabled, "5");
++   ctx->upload_cache = cache && !strcmp(vtestname, "fl-rs-duplex-v0");
++   bool delta = cache || (enabled && !strcmp(enabled, "4"));
+    bool lz4 = delta || (enabled && !strcmp(enabled, "3"));
+    bool duplex = lz4 || (enabled && !strcmp(enabled, "2"));
+-   ctx->delta = delta && !strcmp(vtestname, "fl-rs-delta-v0");
++   ctx->delta = ctx->upload_cache || (delta && !strcmp(vtestname, "fl-rs-delta-v0"));
+    ctx->lz4 = ctx->delta || (lz4 && !strcmp(vtestname, "fl-rs-lz4-v0"));
+    if (ctx->lz4)
+-      fprintf(stderr, "FL_VTEST_CODEC %s\n", ctx->delta ? "delta" : "lz4");
++      fprintf(stderr, "FL_VTEST_CODEC %s\n", ctx->upload_cache ? "duplex" : ctx->delta ? "delta" : "lz4");
+    ctx->zlib_upload = ctx->lz4 || (duplex && !strcmp(vtestname, "fl-rs-zlib2-v0"));
+    ctx->zlib_readback = ctx->zlib_upload ||
+       ((duplex || (enabled && !strcmp(enabled, "1"))) && !strcmp(vtestname, "fl-rs-zlib-v0"));
+@@ -863,6 +870,8 @@
+ #endif
+ 
+    free(ctx->previous);
++   for (unsigned i = 0; i < 4; ++i)
++      free(ctx->uploads[i]);
+    free(ctx->debug_name);
+    if (ctx->context_initialized)
+       virgl_renderer_context_destroy(ctx->ctx_id);
+@@ -1738,6 +1747,16 @@
+       return -EIO;
+    uint32_t n = prefix[0] | ((uint32_t)prefix[1] << 8) |
+                 ((uint32_t)prefix[2] << 16) | ((uint32_t)prefix[3] << 24);
++   /* Four most recent non-reference bulk PUTs, per connection. Even a
++    * reference performs the original GPU transfer to the requested box. */
++   bool bulk = ctx->upload_cache && size >= 262144 && size <= 14745600;
++   if (bulk && (n & 0x80000000u)) {
++      unsigned slot = n & 0x7fffffffu;
++      if (slot >= 4 || ctx->sizes[slot] != size || !ctx->uploads[slot])
++         return -EINVAL;
++      memcpy(data, ctx->uploads[slot], size);
++      return (int)size;
++   }
+    if (n >= size)
+       return -EINVAL;
+    if (!n) {
+@@ -1762,6 +1781,17 @@
+       free(packet);
+       if (status != Z_OK || output != size || input != n)
+          return -EINVAL;
++   }
++   if (bulk) {
++      unsigned slot = ctx->next_upload++ % 4;
++      if (ctx->sizes[slot] != size) {
++         free(ctx->uploads[slot]);
++         ctx->uploads[slot] = malloc(size);
++         if (!ctx->uploads[slot])
++            return -ENOMEM;
++         ctx->sizes[slot] = size;
++      }
++      memcpy(ctx->uploads[slot], data, size);
+    }
+    if (++ctx->zlib_uploads <= 4)
+       fprintf(stderr, "FL_VTEST_PUT n=%u bytes=%u compressed=%u\n",

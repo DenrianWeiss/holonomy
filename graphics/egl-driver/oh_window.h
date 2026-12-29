@@ -568,11 +568,22 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    state->staged = changed;
    d->oh_frame_ready = false;
 #ifdef FL_EGL_BOOT_TRACE
-   const bool measure = sample || frame <= 512;
+   const bool measure = sample || frame <= 2048;
    int64_t draw_start = measure ? oh_monotonic_ns() : 0;
    int diff = state->detect;
 #endif
-   driSwapBuffers(d->dri_drawable);
+#ifdef FL_OH_SMALL_DAMAGE
+   // Keep the history of large transfers for GPU reuse. Forward a small
+   // producer rectangle only when a complete age-one raster is retained.
+   if (changed.count == 1 && !state->detect &&
+       (int64_t)changed.boxes[0].w * changed.boxes[0].h <= 32768 &&
+       surf->Width % 16 == 0) {
+      struct oh_box b = changed.boxes[0];
+      int rect[] = {b.x, surf->Height - b.y - b.h, b.w, b.h};
+      driSwapBuffersWithDamage(d->dri_drawable, 1, rect);
+   } else
+#endif
+      driSwapBuffers(d->dri_drawable);
    changed = state->staged;
    state->detect = 0;
    state->staged.count = 0;
@@ -595,6 +606,9 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    int64_t start = measure ? oh_monotonic_ns() : 0;
 #endif
    int rc = oh.request(w, &slot, &fence);
+#ifdef FL_EGL_BOOT_TRACE
+   int64_t requested = measure ? oh_monotonic_ns() : 0;
+#endif
    if (rc || !slot) {
       char msg[80];
       snprintf(msg, sizeof msg, "EGL request failed %d", rc);
@@ -686,11 +700,14 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
       for (int i = 0; i < repair.count; ++i)
          pixels += (uint64_t)repair.boxes[i].w * repair.boxes[i].h;
       snprintf(trace, sizeof trace, "damage n=%u seq=%u rects=%d copy=%llu total=%d diff=%d draw_us=%lld tid=%d",
-               frame, seq, changed.count, (unsigned long long)pixels, width * height,
+               frame, seq, changed.count > 0 ? changed.count : 0, (unsigned long long)pixels, width * height,
                diff, draw_start < 0 || start < draw_start ? -1LL :
                (long long)((start - draw_start) / 1000), (int)gettid());
       oh_trace(trace);
    }
+#endif
+#ifdef FL_EGL_BOOT_TRACE
+   int64_t copied = measure ? oh_monotonic_ns() : 0;
 #endif
    stage = "EGL unmap failed";
    if ((rc = oh.unmap(buffer)))
@@ -703,12 +720,20 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
       struct oh_box b = changed.boxes[i];
       dirty[i] = (struct Rect){b.x, b.y, (uint32_t)b.w, (uint32_t)b.h};
    }
-   if (changed.count)
+   if (changed.count > 0)
       region = (Region){dirty, changed.count};
    if ((rc = oh.flush(w, slot, -1, region)))
       goto abort;
    oh_presented(state, changed, seq, stride, format);
 #ifdef FL_EGL_BOOT_TRACE
+   if (measure) {
+      int64_t done = oh_monotonic_ns();
+      snprintf(trace, sizeof trace, "pipe n=%u end=%lld req=%lld fence=%lld copy=%lld flush=%lld",
+               frame, (long long)(done/1000), (long long)((requested-start)/1000),
+               (long long)((ready-requested)/1000), (long long)((copied-ready)/1000),
+               (long long)((done-copied)/1000));
+      oh_trace(trace);
+   }
    if (sample) {
       int64_t done = oh_monotonic_ns();
       snprintf(trace, sizeof trace, "submitted n=%u copy_flush_ms=%lld", frame,

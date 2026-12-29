@@ -498,22 +498,32 @@ static void sample_spawn_runtime(void);
 static int sample_appspawn_stacks(void *mode) {
     int ui = (uintptr_t)mode == 2;
     int data = (uintptr_t)mode == 3;
-    const char *tag = data ? "DDMS" : ui ? "UI" : "APP_SPAWN";
+    int web = (uintptr_t)mode == 4;
+    const char *tag = web ? "RENDERER" : data ? "DDMS" : ui ? "UI" : "APP_SPAWN";
     int focused = data;
     unsigned next_s = 90;
-    unsigned capacity = ui ? 48 : 24;
+    // Full per-worker unwinds contend with rendering on the guest gate
+    // and serial console. Keep the leader and any delayed owner by default.
+#ifdef FL_VERBOSE_APP_STACKS
+    const int verbose = 1;
+#else
+    const int verbose = 0;
+#endif
+    unsigned capacity = web ? 16 : ui ? 48 : (data || verbose) ? 24 : 2;
     static const unsigned times[] = {10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300};
     zx_time_t t0 = zx_clock_get_monotonic();
     for (unsigned round = 0; focused ? next_s <= 360 : round < (ui ? 26 : sizeof times / sizeof *times); ++round) {
         unsigned target_s = focused ? next_s : ui ? 240 + 60 * round : times[round];
         if (focused)
-            next_s += 2;
+            // DDMS workers otherwise account for thousands of gate-held
+            // unwinds during package install. Retain the dense diagnostic mode.
+            next_s += data && !verbose ? 10 : 2;
         watch_sleep_until(t0 + (zx_time_t)target_s * 1000000000LL);
         struct appspawn_watch_row *rows =
             (struct appspawn_watch_row *)calloc(capacity, sizeof *rows);
         if (!rows)
             continue;
-        if (!ui && !focused) {
+        if (!web && !ui && !focused) {
             sample_spawn_runtime();
             long start = atomic_load(&spawn_start_ms);
             long now = zx_clock_get_monotonic() / 1000000;
@@ -549,7 +559,7 @@ static int sample_appspawn_stacks(void *mode) {
         // The observer is a native thread with its own mount namespace
         // pointer. Read the guest leader's task name under the gate instead.
         // The kernel task name keeps the last 15 bytes of the bundle name.
-        if (!focused && !ui && signals[1].live) {
+        if (verbose && !focused && !ui && signals[1].live) {
             char comm[16] = {0};
             proc_task_comm(1, comm);
             if (!strcmp(comm, "ohos.sceneboard") || !strcmp(comm, "os.settingsdata") ||
@@ -558,6 +568,10 @@ static int sample_appspawn_stacks(void *mode) {
                 next_s = target_s + 2;
             }
         }
+        char leader[16] = {0};
+        if (!web && !ui && signals[1].live)
+            proc_task_comm(1, leader);
+        int browser = !strcmp(leader, "ei.hmos.browser");
         unsigned emitted = 0;
         for (unsigned s = 1; s < FL_THREAD_SLOTS && emitted < capacity; ++s) {
             if (!signals[s].live)
@@ -571,7 +585,7 @@ static int sample_appspawn_stacks(void *mode) {
             }
             unsigned tid = wr.tid ? wr.tid : (b->tid ? b->tid :
                 (s == 1 ? (unsigned)pid : (unsigned)(FIRST_TID + s - 2)));
-            if (delayed_owner && s != 1 && tid != delayed_owner)
+            if ((delayed_owner || (!web && !ui && !data && !verbose && !browser)) && s != 1 && tid != delayed_owner)
                 continue;
             struct appspawn_watch_row *r = &rows[emitted];
             r->tid = tid;
@@ -586,6 +600,8 @@ static int sample_appspawn_stacks(void *mode) {
             if (zx_clock_get_monotonic() - atomic_load(&gate_owner_ns) >= 3000000)
                 break;
         }
+        if (browser)
+            capacity = 96; // next round, allocate outside the gate
         GATE_UNLOCK();
         uint64_t ms = (uint64_t)(zx_clock_get_monotonic() / 1000000LL);
         for (unsigned j = 0; j < emitted; ++j) {
@@ -603,6 +619,51 @@ static int sample_appspawn_stacks(void *mode) {
     }
     return 0;
 }
+
+#if defined(FL_UI_FLAME) && FL_UI_FLAME
+static int64_t itimer_runtime(unsigned slot);
+// Charge thread CPU between observed SVCs to the ending stack. This is a
+// boundary profile, not a PC interrupt sample or time spent in the SVC.
+static void ui_profile_boundary(unsigned slot) {
+    static unsigned emitted;
+    static _Thread_local unsigned tick;
+    static _Thread_local int64_t last;
+    if (++tick % 8 || emitted >= 6000)
+        return;
+    long ms = zx_clock_get_monotonic() / 1000000;
+    if (ms < 185000 || ms >= 650000)
+        return;
+    char comm[16] = {0};
+    proc_task_comm(1, comm);
+    const char *role = !strcmp(comm, "ohos.sceneboard") ? "SceneBoard" :
+        !strcmp(guest_domain(), "u:r:render_service:s0") ? "RS" : NULL;
+    if (!role)
+        return;
+    int64_t now = itimer_runtime(slot);
+    if (now <= 0)
+        return;
+    int64_t delta = now - last;
+    if (last && delta >= 0 && delta < 8000000)
+        return;
+    int first = !last;
+    last = now;
+    if (first || delta <= 0)
+        return;
+    char frames[8][128], stack[1024] = {0};
+    unsigned n = watch_unwind(&watch_regs[slot], 8, frames);
+    if (!n)
+        return;
+    for (unsigned j = 0; j < n; ++j) {
+        if (j)
+            strcat(stack, ";");
+        strcat(stack, frames[j]);
+    }
+    ++emitted;
+    LOG("FL_UI_CPU ms=%ld role=%s tid=%u us=%ld nr=%lu frames=%s\n",
+        ms, role, watch_regs[slot].tid, (long)(delta / 1000),
+        (unsigned long)watch_regs[slot].nr, stack);
+}
+#endif
 
 // Called under the guest gate. The initial AppSpawn domain admits an
 // observer once per process. Changing to the application domain must not
@@ -625,6 +686,9 @@ static void appspawn_syscall_boundary(const zx_restricted_state_t *state, int ti
         // Include fast-path calls that did not acquire the gate. This is
         // the sequence of the saved boundary, not the number of samples.
         watch_regs[slot].calls = call;
+#if defined(FL_UI_FLAME) && FL_UI_FLAME
+        ui_profile_boundary(slot);
+#endif
         boundaries[slot] = (struct boundary){call, state->x[8], state->x[30], (unsigned)tid};
     }
 }

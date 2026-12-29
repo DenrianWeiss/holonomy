@@ -46,7 +46,12 @@ struct event_state {
     _Atomic uint64_t file_pos;
     uint64_t present_point;
     atomic_uint present_state;
+    // Supervisor-only description state. Keep all existing offsets unchanged.
+    _Atomic int64_t inet_timeout[2];
+    unsigned inet_family;
+    char inet_owner[128];
 };
+_Static_assert(sizeof(struct event_state) <= 4096, "shared description fits in one page");
 struct epoll_shared;
 #include "bms-param.inc"
 struct guest_handle {
@@ -84,7 +89,7 @@ struct guest_handle {
     zx_handle_t oem_volume;
 #endif
     unsigned flags, pipe_end, kind, listening, mode, uid, gid, spawn_side;
-    unsigned netlink, nl_port, rd_shutdown, wr_shutdown;
+    unsigned netlink, nl_port, rd_shutdown, wr_shutdown, unix_netns;
     int64_t timeout[2];
     unsigned char address[108];
     size_t length;
@@ -1367,6 +1372,7 @@ static int inet_clone_channel(zx_handle_t ch, zx_handle_t *out) {
     return ZX_ERR_NO_RESOURCES;
 }
 static void package_retarget(unsigned, unsigned);
+static unsigned char inet_fd_fam[MAXFD];
 #include "duplicate.inc"
 #include "memfd.inc"
 // The first two words are init's auxv copy. Only an inherited sealed cache
@@ -1807,6 +1813,10 @@ static long vx_chmod_chown(const char *path, long nr, uint64_t *x, int trailing_
 static long vx_chmod_chown_fd(const struct file *file, long nr, unsigned first, unsigned second);
 #include "pty-glue.inc"
 #define SB_HAS_FIFO 1
+// Set by a successful ArkWeb package open. Only fixed tokens and descriptor
+// classes are logged, never message contents or epoll user data.
+static _Atomic unsigned web_client_pid;
+#define FL_WEB_POLL_TRACE 1
 #include "events.inc"
 static void ws_forget_name(unsigned i) {
     struct file *file = &params[i].file;
@@ -2588,7 +2598,7 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         if (file && !strcmp(file->path, "/dev/binder"))
             return binder_ioctl((unsigned)x[1], x[2]);
         if (file) {
-            long ifrc = pk32_if_ioctl(file, (unsigned)x[1], x[2]);
+            long ifrc = pk32_if_ioctl(file, (unsigned)x[1], x[2], handles[description(x[0])].unix_netns);
             if (ifrc != -38)
                 return ifrc;
         }
@@ -3019,7 +3029,9 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         int release_gate = n >= PK32_BIO_CHUNK && nr == FL_pwrite64 &&
                            pi_w >= 0 && !desc_file_pos_state(fd);
         zx_handle_t vh = v;
-        if (n >= PK32_BIO_MIN && (!release_gate ||
+        // Keep the preflight user copy for small extending writes.
+        size_t direct_min = want_vsz == old_vsz ? PK32_BIO_MIN : PK32_BIO_GROW_MIN;
+        if (n >= direct_min && (!release_gate ||
             !zx_handle_duplicate(v, ZX_RIGHT_SAME_RIGHTS, &vh))) {
             if (want_vsz != old_vsz && zx_vmo_set_size(v, (uint64_t)want_vsz)) {
                 if (release_gate)
@@ -4333,8 +4345,11 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
                 if (remote != -2)
                     return remote;
             }
-            if (!file && (nr == FL_openat || nr == FL_newfstatat || nr == FL_faccessat) &&
-                !(nr == FL_openat && (x[2] & 64))) {
+            // musl realpath probes every component with readlinkat. Use the
+            // same installed view as stat/open so regular archive members
+            // report EINVAL and genuinely missing components report ENOENT.
+            if (!file && (nr == FL_openat || nr == FL_newfstatat || nr == FL_faccessat ||
+                          nr == FL_readlinkat) && !(nr == FL_openat && (x[2] & 64))) {
                 file = yundun_lib_fallback(path);
                 // Installd probes the output name before extraction. A ROM
                 // member is not an installed inode and must not satisfy this probe.
@@ -5337,6 +5352,22 @@ long file_call(long nr, uint64_t *x) {
                 if (w > 0)
                     zx_debug_write(line, (size_t)w < sizeof line ? (size_t)w : sizeof line - 1);
             }
+        }
+    }
+    if ((nr == FL_openat || nr == FL_readlinkat || nr == FL_newfstatat) &&
+        path[0] == '/' && !strncmp(path, "/data/", 6) && strstr(path, "arkwebcore/")) {
+        static unsigned web_probes;
+        const char *leaf = strrchr(path, '/') + 1;
+        if (web_probes < 32 && (!strcmp(leaf, "entry.hap") || !strcmp(leaf, "feature.hap") ||
+                                !strcmp(leaf, "icudtl.dat") || !strcmp(leaf, "resources.pak"))) {
+            unsigned p, u, g;
+            guest_ids(&p, &u, &g);
+            if (nr == FL_openat && rc >= 0 && !strcmp(leaf, "entry.hap"))
+                atomic_store(&web_client_pid, p);
+            char line[112];
+            snprintf(line, sizeof line, "FL_WEB_FILE pid=%u leaf=%s nr=%ld rc=%ld n=%u\n",
+                     p, leaf, nr, rc, ++web_probes);
+            zx_debug_write(line, strlen(line));
         }
     }
     hap_lib_miss_log(nr, rc, path);

@@ -13,8 +13,11 @@ cd "$work"
 [ "$(git -C virglrenderer rev-parse HEAD)" = dd0652b13e589c4c124ea79123a3adcd85173f4f ]
 suffix=zlib
 if [ "${FL_VTEST_ZLIB:-1}" = 2 ]; then suffix=zlib2; fi
-if [ "${FL_VTEST_ZLIB:-1}" = 3 ]; then
+if [ "${FL_VTEST_ZLIB:-1}" = 3 ] || [ "${FL_VTEST_ZLIB:-1}" = 4 ] || [ "${FL_VTEST_ZLIB:-1}" = 5 ] || [ "${FL_VTEST_ZLIB:-1}" = 6 ]; then
     suffix=lz4
+    if [ "$FL_VTEST_ZLIB" = 6 ]; then suffix=sparse; fi
+    if [ "$FL_VTEST_ZLIB" = 5 ]; then suffix=duplex; fi
+    if [ "$FL_VTEST_ZLIB" = 4 ]; then suffix=delta; fi
     export PKG_CONFIG_PATH="$PKG_CONFIG_PATH:$(brew --prefix lz4)/lib/pkgconfig"
 fi
 src=virglrenderer-$suffix
@@ -29,7 +32,22 @@ apply_patch_once() {
     fi
 }
 apply_patch_once host-metal.patch
-if [ "$suffix" = lz4 ] && git -C "$src" apply --reverse --check "$here/host-lz4.patch" 2>/dev/null; then
+if [ "$suffix" = sparse ] && git -C "$src" apply --reverse --check "$here/host-targets.patch" 2>/dev/null; then
+    :
+elif [ "$suffix" = sparse ] && git -C "$src" apply --reverse --check "$here/host-sparse.patch" 2>/dev/null; then
+    :
+elif [ "$suffix" = duplex ] && git -C "$src" apply --reverse --check "$here/host-duplex.patch" 2>/dev/null; then
+    :
+elif [ "$suffix" = delta ] && git -C "$src" apply --reverse --check "$here/host-delta.patch" 2>/dev/null; then
+    :
+elif [ "$suffix" = delta ] || [ "$suffix" = duplex ] || [ "$suffix" = sparse ]; then
+    apply_patch_once host-zlib.patch
+    apply_patch_once host-zlib2.patch
+    apply_patch_once host-lz4.patch
+    apply_patch_once host-delta.patch
+    if [ "$suffix" != delta ]; then apply_patch_once host-duplex.patch; fi
+    if [ "$suffix" = sparse ]; then apply_patch_once host-sparse.patch; fi
+elif [ "$suffix" = lz4 ] && git -C "$src" apply --reverse --check "$here/host-lz4.patch" 2>/dev/null; then
     :
 elif [ "$suffix" = zlib ]; then
     apply_patch_once host-zlib.patch
@@ -38,6 +56,10 @@ elif ! git -C "$src" apply --reverse --check "$here/host-zlib2.patch" 2>/dev/nul
     apply_patch_once host-zlib2.patch
 fi
 if [ "$suffix" = lz4 ]; then apply_patch_once host-lz4.patch; fi
+if [ "$suffix" = sparse ] && ! git -C "$src" apply --reverse --check "$here/host-targets.patch" 2>/dev/null; then
+    apply_patch_once host-readback.patch
+    apply_patch_once host-targets.patch
+fi
 meson setup "build-$suffix" "$src" --prefix="$work/runtime-$suffix" --libdir=lib \
     -Dplatforms=egl -Dvtest=true --wrap-mode=nodownload
 ninja -C "build-$suffix" vtest/virgl_test_server

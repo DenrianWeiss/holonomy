@@ -54,6 +54,9 @@ static struct frame_result frame_compare(const struct frame_reference *ref, uint
     static const unsigned char samgr_id[16] = {
         0x34,0x22,0x22,0x00,0xb8,0x74,0x17,0x2f,0x68,0xb8,0x56,0x7f,0xa5,0x25,0x90,0xf6
     };
+    static const unsigned char cellular_id[16] = {
+        0x55,0x8e,0xd8,0x60,0x9b,0xc0,0x5c,0x09,0xfe,0xde,0x61,0xb1,0x8a,0xc4,0xba,0xb4
+    };
     struct binding_site {
         uintptr_t ret, got, note;
         const unsigned char *build;
@@ -64,6 +67,7 @@ static struct frame_result frame_compare(const struct frame_reference *ref, uint
         {0x2b888, 0x50ca0, 0x2d4, extension_id},  // OnConfigurationUpdated
         {0x4a9c, 0x9710, 0x2d4, component_id},    // ComponentSchedPlugin::DispatchResource
         {0xbf2ec, 0xdc650, 0x364, samgr_id},      // CommonEvent Want param helper
+        {0x82b38, 0x128d40, 0x2d4, cellular_id},  // CellularCallStub::InitDtmfFuncMap helper
     };
     const struct binding_site *site = NULL;
     for (size_t i = 0; i < sizeof sites / sizeof *sites; ++i) {

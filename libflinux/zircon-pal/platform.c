@@ -44,11 +44,24 @@ static int transfer(void *dst, const void *src, unsigned long n, int to_guest) {
     if (!src || !dst)
         return -14;
 #ifdef __Fuchsia__
-    size_t actual = 0;
-    zx_status_t status =
-        to_guest ? zx_process_write_memory(zx_process_self(), (uintptr_t)dst, src, n, &actual)
-                 : zx_process_read_memory(zx_process_self(), (uintptr_t)src, dst, n, &actual);
-    return status == ZX_OK && actual == n ? 0 : -14;
+    // The remote side of the debugger syscalls uses VMO access, ignoring
+    // mapping permissions. Keep the guest on the local usercopy side so
+    // Zircon checks every page, including protection changes after mmap.
+    uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+    if (n > UINTPTR_MAX - d || n > UINTPTR_MAX - s)
+        return -14;
+    while (n) {
+        size_t take = n > 262144 ? 262144 : n, actual = 0;
+        zx_status_t status =
+            to_guest ? zx_process_read_memory(zx_process_self(), s, (void *)d, take, &actual)
+                     : zx_process_write_memory(zx_process_self(), d, (const void *)s, take, &actual);
+        if (status != ZX_OK || !actual || actual > take)
+            return -14;
+        d += actual;
+        s += actual;
+        n -= actual;
+    }
+    return 0;
 #else
     // Native test harness accepts only trusted in-process buffers.
     (void)to_guest;

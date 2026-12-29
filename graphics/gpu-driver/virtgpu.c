@@ -240,6 +240,12 @@ static int refresh(void *unused) {
             rc = update_scanout(transfer);
             sample_cost(&upload, begin);
             if (!rc) {
+                if (frame != last_frame && frame <= 2048) {
+                    zx_time_t end = zx_clock_get_monotonic();
+                    LOG("FL_SCAN_FRAME id=%u end=%ld upload=%ld delta=%u\n",
+                        frame, (long)(end / 1000), (long)((end - begin) / 1000),
+                        frame - last_frame);
+                }
                 presented += frame != last_frame;
                 last_frame = frame;
                 ++transfers;

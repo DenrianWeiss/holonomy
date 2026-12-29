@@ -3,6 +3,8 @@
 #include <string.h>
 
 // Top-left origin. No boxes denotes the conservative full-frame fallback.
+// Negative count is internal only: the retained image is byte-identical.
+#define OH_UNCHANGED (-1)
 struct oh_box { int x, y, w, h; };
 struct oh_region { int count; struct oh_box boxes[32]; };
 struct oh_damage_state {
@@ -31,6 +33,32 @@ oh_from_egl(int width, int height, const int *rects, int count)
    return result;
 }
 
+// Only compact the private repair list. All source pixels belong to the
+// current raster, so copying the bounding box is safe when no more costly
+// than separate row copies. Do not alter producer damage or buffer age.
+static inline struct oh_region
+oh_compact_repair(struct oh_region r)
+{
+   for (int i = 0; i < r.count; ++i) {
+      struct oh_box *a = &r.boxes[i];
+      for (int j = i + 1; j < r.count;) {
+         struct oh_box b = r.boxes[j];
+         int x = a->x < b.x ? a->x : b.x, y = a->y < b.y ? a->y : b.y;
+         int right = a->x + a->w, bottom = a->y + a->h;
+         if (right < b.x + b.w) right = b.x + b.w;
+         if (bottom < b.y + b.h) bottom = b.y + b.h;
+         if ((int64_t)(right-x)*(bottom-y) <= (int64_t)a->w*a->h + (int64_t)b.w*b.h) {
+            *a = (struct oh_box){x, y, right-x, bottom-y};
+            r.boxes[j] = r.boxes[--r.count];
+            j = i + 1;
+         } else {
+            ++j;
+         }
+      }
+   }
+   return r;
+}
+
 // Each NativeWindow buffer has a distinct age. EGL age describes the retained
 // software raster only. Repair the selected slot back to its last presentation.
 static inline struct oh_region
@@ -41,9 +69,13 @@ oh_repair(const struct oh_damage_state *s, struct oh_region delta,
       const struct oh_presentation *p = &s->history[i];
       if (p->seq == seq) {
          if (p->stride == stride && p->format == format)
-            return delta;
+            return oh_compact_repair(delta);
          break;
       }
+      if (p->delta.count == OH_UNCHANGED)
+         continue;
+      if (delta.count == OH_UNCHANGED)
+         delta.count = 0;
       if (!p->delta.count || p->delta.count > 32 - delta.count)
          break;
       for (int j = 0; j < p->delta.count; ++j)
@@ -90,7 +122,9 @@ oh_stage_diff(int width, int height, char *dst, int pitch,
    }
    // Identical frames still need a queue submission. Do not claim a fake
    // dirty pixel. No region also covers the full-screen change case.
-   if (!right || (left == 0 && right == bytes && first == 0 && last == height-1))
+   if (!right)
+      return (struct oh_region){.count = OH_UNCHANGED};
+   if (left == 0 && right == bytes && first == 0 && last == height-1)
       return (struct oh_region){0};
    return (struct oh_region){1, {{left/4, first, (right-left)/4, last-first+1}}};
 }

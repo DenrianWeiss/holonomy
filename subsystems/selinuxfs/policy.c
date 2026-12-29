@@ -507,6 +507,18 @@ static int policy_allows(sepol_security_id_t src, sepol_security_id_t dst,
            !sepol_compute_av(src, dst, cls, mask, &av) && (av.allowed & mask) == mask;
 }
 
+int security_execmem(const char *subject) {
+    if (!subject || !*subject || !enter())
+        return 0;
+    sepol_security_id_t sid;
+    sepol_security_class_t cls;
+    int ok = !prepare() && !sepol_string_to_security_class("process", &cls) &&
+             !sepol_context_to_sid(subject, strlen(subject), &sid) &&
+             policy_allows(sid, sid, cls, "execmem");
+    mtx_unlock(&mutex);
+    return ok;
+}
+
 int security_uevent_socket(const char *subject, const char *owner, const char *permission) {
     if (!subject || !*subject || !owner || !*owner || !permission || !*permission || !enter())
         return 0;

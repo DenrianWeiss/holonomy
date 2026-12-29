@@ -29,6 +29,7 @@ static int new_socket(long type) {
             handles[i].cloexec = type & 0x80000;
             handles[i].flags = type & 0x800;
             handles[i].kind = type & 15;
+            handles[i].unix_netns = fl_netns_id();
             handles[i].sndbuf = handles[i].rcvbuf = socket_buffer_default;
             return i;
         }
@@ -112,7 +113,7 @@ static int socket_payload_in(int fd, long nr, const uint64_t *x, const char *rou
             take = 262144;
         int invalid = !src || src > UINTPTR_MAX - len;
         int status = invalid ? ZX_ERR_INVALID_ARGS :
-            zx_process_read_memory(zx_process_self(), src + done, (char *)dst + done, take, &actual);
+            zx_process_write_memory(zx_process_self(), (uintptr_t)dst + done, (void *)(src + done), take, &actual);
         if (status || !actual || actual > take) {
             static unsigned counts[2];
             unsigned n = ++counts[nr == FL_write];
@@ -163,7 +164,7 @@ static int tee_address(const unsigned char *address, size_t length) {
            !memcmp(address + 1, &HUB_TEE_SOCKET[1], length - 1);
 }
 static int tee_listener_socket(int fd) {
-    return handles[fd].kind == 1 && tee_address(handles[fd].address, handles[fd].length);
+    return !handles[fd].unix_netns && handles[fd].kind == 1 && tee_address(handles[fd].address, handles[fd].length);
 }
 static int tee_listener_access(void) {
     unsigned pid, uid, gid;
@@ -572,12 +573,12 @@ static long unix_socket_setsockopt(int fd, uint64_t *x) {
 // realpath / unlink); abstract keys are '@abs/...' strings starting with '@'
 // that never collide with '/' pathname keys. Cached address keeps canonical
 // path string for pathname sockets and raw sun_path bytes for abstract ones.
-static int stream_addr_canonical(const unsigned char *sun_path, size_t raw_len,
+static int stream_addr_canonical(unsigned netns, const unsigned char *sun_path, size_t raw_len,
                                  char key[110], char store[110], size_t *store_len) {
     if (raw_len < 1 || raw_len > 108)
         return -22;
     char path_out[512];
-    int rc = unix_datagram_addr_key(sun_path, raw_len, key, path_out);
+    int rc = unix_datagram_addr_key(netns, sun_path, raw_len, key, path_out);
     if (rc)
         return rc;
     if (sun_path[0]) {
@@ -1378,7 +1379,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
     }
     case FL_socket:
 #ifdef FL_CORE_IMAGES
-        if (x[0] == 16 && x[2] == 15) {
+        if (x[0] == 16 && x[2] == 15 && !fl_private_netns()) {
             int socket_fd = ue_event_socket(x[1], x[2]);
             static unsigned probes;
             if (probes++ < 2) {
@@ -1517,7 +1518,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
         size_t n = x[2] - 2;
         if (address[2])
             n = unix_bounded_strlen((const char *)address + 2, x[2] - 2);
-        if (handles[fd].kind == 1 && tee_address(address + 2, n)) {
+        if (!handles[fd].unix_netns && handles[fd].kind == 1 && tee_address(address + 2, n)) {
             if (handles[fd].connected)
                 return -EISCONN;
             if (handles[fd].listener || handles[fd].listening)
@@ -1622,7 +1623,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
             if (path_n > sizeof handles[fd].address)
                 path_n = sizeof handles[fd].address;
             char key[110] = {0}, resolved[512] = {0};
-            int arc = unix_datagram_addr_key(address + 2, raw_n, key, resolved);
+            int arc = unix_datagram_addr_key(handles[fd].unix_netns, address + 2, raw_n, key, resolved);
             if (arc)
                 return arc;
             if (nr == FL_bind) {
@@ -1687,7 +1688,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
         size_t stream_store_len = 0;
         int stream_key_ok = 0;
         if (handles[fd].kind != 2 && x[2] >= 2 && x[2] <= 110) {
-            int src = stream_addr_canonical(address + 2, x[2] - 2,
+            int src = stream_addr_canonical(handles[fd].unix_netns, address + 2, x[2] - 2,
                                             stream_key, stream_store, &stream_store_len);
             if (src)
                 return src;
@@ -1706,6 +1707,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
         size_t cmp_len = stream_key_ok ? stream_store_len : n;
         FOR_OPEN_FD(int, i, 3) {
             if (i == fd || handles[i].file != &socket_node || handles[i].length != cmp_len ||
+                (!address[2] && handles[i].unix_netns != handles[fd].unix_netns) ||
                 memcmp(handles[i].address, cmp_addr, cmp_len))
                 continue;
             if (nr == FL_bind)
@@ -1846,7 +1848,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
             // poll_lookup and wait_object all handle handles[fd].listener).
             char lkey[110], lstore[110];
             size_t lslen = 0;
-            if (!stream_addr_canonical((const unsigned char *)handles[fd].address,
+            if (!stream_addr_canonical(handles[fd].unix_netns, (const unsigned char *)handles[fd].address,
                                        handles[fd].length, lkey, lstore, &lslen)) {
                 zx_handle_t ep = hub_endpoint(lkey, 2);
                 if (!ep)
@@ -1990,6 +1992,7 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
                 goto accept_conn_err;
             }
             handles[other].kind = handles[fd].kind;
+            handles[other].unix_netns = handles[fd].unix_netns;
             handles[other].flags |= 2;
             handles[other].peer = cpeer;
             handles[other].connected = conn;
@@ -2435,7 +2438,21 @@ static long event_call(long nr, uint64_t *x, char path[512]) {
             signal_pipe = socket_send_sigpipe(handles[fd].kind, flags);
         }
     }
+    int web_endpoint = 0;
+    if (nr == FL_connect && x[2] >= sizeof "/dev/unix/socket/NWebSpawn" + 1 && x[2] <= 110) {
+        char prefix[sizeof "/dev/unix/socket/NWebSpawn" + 1];
+        web_endpoint = !__arch_copy_from_user(prefix, (void *)x[1], sizeof prefix) &&
+                       !memcmp(prefix + 2, "/dev/unix/socket/NWebSpawn", sizeof prefix - 2);
+    }
     long rc = event_dispatch(nr, x, path);
+    if (web_endpoint || (nr == FL_sendmsg && rc < 0 && !strcmp(guest_domain(),"u:r:foundation:s0"))) {
+        static unsigned reports;
+        if (reports++ < 64) {
+            char line[100];
+            snprintf(line, sizeof line, "FL_WEB_ENDPOINT nr=%ld fd=%d rc=%ld\n", nr, (int)x[0], rc);
+            zx_debug_write(line, strlen(line));
+        }
+    }
     if (rc == -EPIPE && signal_pipe) {
         unlock_guest();
         guest_socket_sigpipe();

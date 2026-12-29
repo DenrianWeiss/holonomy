@@ -25,6 +25,7 @@ help:
 	    'make el5-sign-build   Build the EL5 kernel after code-sign-port/fetch.sh' \
 	    'make guest            Package the EL5 kernel' \
 	    'make egl-build        Build the graphics driver' \
+	    'make combined-profile Prepare Venus, XEngine and ANCO for an indexed OTA' \
 	    'make codec            Build the OpenHarmony audio codec'
 
 all: integrated-iz
@@ -136,9 +137,12 @@ out/directory-profile.h: force-directory-profile | out
 	printf '%s\n' '$(if $(filter 1,$(EXCLUSIVE_DIRECTORY_LABELS)),#define FL_EXCLUSIVE_DIRECTORY_LABELS 1,#undef FL_EXCLUSIVE_DIRECTORY_LABELS)' >"$$header"; \
 	cmp -s "$$header" $@ || mv "$$header" $@
 .PHONY: force-integrated-display
+out/ui-flame.h: force-integrated-display | out
+	@printf '#define FL_UI_FLAME $(if $(filter 1,$(FL_UI_FLAME)),1,0)\n' > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 out/integrated-display.h: force-integrated-display | out
-	@case "$(or $(QEMU_MODE),1024x600)" in 2560x1440) wide=1;; 1024x600) wide=0;; *) echo "Unsupported QEMU_MODE"; exit 1;; esac; \
-	printf '#define FL_GUIDE_DISPLAY %s\n' "$$wide" > $@.tmp; \
+	@case "$(or $(QEMU_MODE),1920x1080)" in 2560x1440) mode=1;; 1920x1080) mode=2;; 1024x600) mode=0;; *) echo "Unsupported QEMU_MODE"; exit 1;; esac; \
+	printf '#define FL_GUIDE_DISPLAY %s\n' "$$mode" > $@.tmp; \
 	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 out/qemu-guest.dtb: zircon-pal/qemu-guest.dts | out
 	dtc -I dts -O dtb -o $@.tmp $<
@@ -181,7 +185,7 @@ RUNTIME_DIRS := access-token ashmem binder display fuchsia-extension gpu-driver 
 RUNTIME := $(foreach dir,$(RUNTIME_DIRS),$(wildcard $(dir)/*.[chS] $(dir)/*.inc)) \
     $(TA_INPUTS) zircon-pal/vfs.c liblinux/arch/liblinux/include/liblinux/fl_seccomp.h \
     out/runtime/lib/ld.so.1 out/linux-bsearch.o out/libsepol.a $(PORT_LIBS) Makefile
-CONFIG := out/directory-profile.h out/integrated-display.h out/volume-layout.h
+CONFIG := out/directory-profile.h out/integrated-display.h out/ui-flame.h out/volume-layout.h
 TRACE_FLAGS := -DFL_TRACE_PORT_ENABLED -Wl,--wrap=zx_debug_write
 RUNNER_ENTRY = -DFL_BOARD_DEVICES fuchsia-extension/init.c $(BOARD_DRIVER_INPUTS) \
     -DFL_TEE_SIM tee-sim/client.c tee-sim/agent.c $(IZ_CLIENT) $(TRACE_FLAGS) \
@@ -230,6 +234,31 @@ codec: out/codec/ohos/libomx_audio_codec.z.so
 out/codec/ohos/libomx_audio_codec.z.so: omx/component.cpp omx/build.sh codec/encoder.c codec/encoder.h codec/build.sh
 	sh omx/build.sh arm
 
+# Optional Vulkan components used by the combined desktop image.
+VENUS_ICD := out/venus/src/virtio/vulkan/libvulkan_virtio.so
+ANCO_ARM := out/anco-arm/sdk/lib/libvulkan_virtio.so
+ANCO_ARM64 := out/anco-arm64/sdk/lib/libvulkan_virtio.so
+XENGINE := out/xengine/libxengine.so
+
+.PHONY: venus-driver anco-drivers xengine-build generic-profile combined-profile
+venus-driver: $(VENUS_ICD)
+anco-drivers: $(ANCO_ARM) $(ANCO_ARM64)
+xengine-build: $(XENGINE)
+
+$(VENUS_ICD): gpu-driver/build.sh mesa3d/src/vulkan/meson.build | out
+	OH="$(OH)" bash gpu-driver/build.sh
+$(ANCO_ARM) $(ANCO_ARM64): anco-driver/build.sh anco-driver/anco.sym mesa3d/src/vulkan/meson.build | out
+	bash anco-driver/build.sh $(if $(filter $(ANCO_ARM64),$@),arm64,arm)
+$(XENGINE): xengine-compat/build.sh xengine-compat/xeg.cpp | out
+	OH="$(OH)" bash xengine-compat/build.sh
+
+generic-profile: venus-driver xengine-build
+	LLVM_NM="$(LLVM)/llvm-nm" python3 -B xengine-compat/profile.py "$(OTA_RUN)" out/generic-run $(VENUS_ICD) $(XENGINE)
+	python3 -B gpu-driver/check_index.py "$(OTA_RUN)" out/generic-run system
+combined-profile: generic-profile anco-drivers
+	LLVM_READELF="$(LLVM)/llvm-readelf" python3 -B anco-driver/profile.py out/generic-run out/combined-run $(ANCO_ARM) $(ANCO_ARM64)
+	python3 -B gpu-driver/check_index.py "$(OTA_RUN)" out/combined-run combined
+
 OTA ?= update_full_base.zip
 ota-extract:
 	python3 update-loader/extract.py "$(OTA)" $(OTA_IMAGES)
@@ -241,7 +270,6 @@ ota-drivers:
 
 # Explicit first boot only. Use a fresh run directory for each invocation.
 .PHONY: abi-commercial-test abi-commercial-tee-test
-abi-commercial-test abi-commercial-tee-test: QEMU_MODE ?= 2560x1440
 abi-commercial-tee-test: out/fl-integrated-iz-install
 abi-commercial-test: out/fl-integrated-install
 abi-commercial-test abi-commercial-tee-test: out/codec/ohos/libomx_audio_codec.z.so out/el5-sign-core/guest.so out/libdh-lnxbase.so.1

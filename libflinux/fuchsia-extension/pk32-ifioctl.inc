@@ -151,7 +151,7 @@ static int pk32_if_query(zx_handle_t ch, unsigned cmd, unsigned char *ifr, uint6
     return 0;
 }
 
-static long pk32_if_remote(unsigned cmd, uintptr_t arg) {
+static long pk32_if_remote(unsigned cmd, uintptr_t arg, unsigned netns) {
     unsigned char ifr[PK32_IFREQ_BYTES];
     if (cmd != SIOCGIFCONF && __arch_copy_from_user(ifr, (const void *)arg, sizeof ifr))
         return -EFAULT;
@@ -162,7 +162,7 @@ static long pk32_if_remote(unsigned cmd, uintptr_t arg) {
     if (z)
         return inet_errno_from_zx(z, -EIO);
     unlock_guest();
-    int rc = hub_inet_open(INET_AF_INET, 2, 0, server, &ev);
+    int rc = hub_inet_open(INET_AF_INET, 2, 0, netns, server, &ev);
     if (rc == -ENODEV)
         zx_handle_close(server);
     if (!rc)
@@ -182,13 +182,13 @@ static long pk32_if_remote(unsigned cmd, uintptr_t arg) {
     return copyout((long)arg, ifr, sizeof ifr) < 0 ? -EFAULT : 0;
 }
 
-static long pk32_if_ioctl(const struct file *file, unsigned cmd, uintptr_t arg) {
+static long pk32_if_ioctl(const struct file *file, unsigned cmd, uintptr_t arg, unsigned netns) {
     if (!pk32_if_is_socket_file(file))
         return -38;
     if (cmd == SIOCGIFCONF) {
-        struct pk32_if_api *api = pk32_if_api_get();
+        struct pk32_if_api *api = netns ? NULL : pk32_if_api_get();
         if (!api || !api->dev_ifconf)
-            return pk32_if_remote(cmd, arg);
+            return pk32_if_remote(cmd, arg, netns);
         unlock_guest();
         int rc = api->dev_ifconf(api->init_net, (void *)arg);
         lock_guest();
@@ -196,9 +196,9 @@ static long pk32_if_ioctl(const struct file *file, unsigned cmd, uintptr_t arg) 
     }
     if (!pk32_if_cmd_is_get(cmd))
         return -38;
-    struct pk32_if_api *api = pk32_if_api_get();
+    struct pk32_if_api *api = netns ? NULL : pk32_if_api_get();
     if (!api)
-        return pk32_if_remote(cmd, arg);
+        return pk32_if_remote(cmd, arg, netns);
 
     unsigned char ifr[PK32_IFREQ_BYTES];
     if (__arch_copy_from_user(ifr, (const void *)arg, sizeof ifr))

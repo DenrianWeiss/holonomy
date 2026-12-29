@@ -2,6 +2,7 @@
 // Included by the Mesa vtest winsys. The guest DMA file belongs to the
 // producer. Keep the mapping alive after EGLImage destruction and upload
 // changed rows before a command buffer samples this resource.
+#include <time.h>
 #include "frontend/winsys_handle.h"
 #include "oh_virgl.h"
 
@@ -53,17 +54,118 @@ fl_vtest_refresh(struct virgl_winsys *vws, struct virgl_hw_res *res)
       return;
    unsigned row = util_format_get_stride(res->format, res->width);
    unsigned first = res->height, end = 0;
+   unsigned left = row, right = 0;
+   // Only single-pixel blocks permit byte-to-pixel conversion below.
+   unsigned bpp = util_format_get_stride(res->format, 1);
+   bool trim = FL_VTEST_DELTA && res->oh_uploaded && bpp &&
+               (uint64_t)bpp * res->width == row && !virgl_vtest_winsys(vws)->protocol_version;
    for (unsigned y = 0; y < res->height; ++y) {
       const char *src = (char *)res->oh_base + res->oh_offset + y * res->oh_stride;
       char *dst = (char *)res->ptr + y * row;
       if (res->oh_uploaded && !memcmp(src, dst, row))
          continue;
-      memcpy(dst, src, row);
+      unsigned l = 0, r = row;
+      if (trim) {
+         unsigned step = bpp*16;
+         while (left-l >= step && !memcmp(src+l, dst+l, step)) l += step;
+         while (r-right >= step && r-l >= step && !memcmp(src+r-step, dst+r-step, step)) r -= step;
+         while (l < left && !memcmp(src+l, dst+l, bpp)) l += bpp;
+         while (r > right && r > l && !memcmp(src+r-bpp, dst+r-bpp, bpp)) r -= bpp;
+      }
+      if (l < left) left = l;
+      if (r > right) right = r;
+      memcpy(dst+l, src+l, r-l);
       if (first > y) first = y;
       end = y + 1;
    }
    if (first < end) {
+#if FL_VTEST_SPARSE
+      // The CPU shadow now includes all row edits, including padding
+      // removal. Only an exact full match may substitute a GPU copy.
+      struct virgl_vtest_winsys *stream = virgl_vtest_winsys(vws);
+      unsigned bytes = row * res->height;
+      if (!stream->protocol_version && (bytes == 8294400 || bytes == 14745600)) {
+         uint64_t start = 0;
+         struct timespec ts;
+         if (stream->fl_reads <= 2048 && !clock_gettime(CLOCK_MONOTONIC, &ts))
+            start = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+         unsigned src = stream->fl_copy_source;
+         unsigned sf = stream->fl_copy_format, df = res->format;
+         bool swap = sf != df;
+         bool equal = src && src != res->res_handle && stream->fl_previous_size == bytes &&
+                      stream->fl_copy_width == res->width && stream->fl_copy_height == res->height &&
+                      (sf == PIPE_FORMAT_R8G8B8A8_UNORM || sf == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+                      (df == PIPE_FORMAT_R8G8B8A8_UNORM || df == PIPE_FORMAT_B8G8R8A8_UNORM);
+         if (equal && !swap)
+            equal = !memcmp(stream->fl_previous, res->ptr, bytes);
+         if (equal && swap) {
+            const uint8_t *a = stream->fl_previous, *b = res->ptr;
+            // Reduce a page of pixels at once so the compiler can use
+            // SIMD, without reading past a final partial page.
+            for (unsigned base = 0; base < bytes; base += 4096) {
+               unsigned len = bytes-base < 4096 ? bytes-base : 4096;
+               uint32_t diff = 0;
+               for (unsigned i = 0; i < len; i += 4) {
+                  uint32_t x, y;
+                  memcpy(&x, a+base+i, 4);
+                  memcpy(&y, b+base+i, 4);
+                  uint32_t rb = ((x >> 16) ^ x) & 255;
+                  diff |= x ^ y ^ rb ^ (rb << 16);
+               }
+               if (diff) {
+                  equal = false;
+                  break;
+               }
+            }
+         }
+         if (start && !clock_gettime(CLOCK_MONOTONIC, &ts)) {
+            uint64_t now = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+            char msg[126];
+            snprintf(msg, sizeof msg, "import n=%u src=%u dst=%u fmt=%u equal=%u gpu=%u bytes=%u check=%llu",
+                     stream->fl_reads, src, res->res_handle, res->format, equal, equal,
+                     (end-first)*(right-left), (unsigned long long)(now-start));
+            fl_virgl_trace(msg);
+         }
+         if (equal) {
+            if (swap) {
+               uint32_t cmd[] = {
+                  VIRGL_CMD0(VIRGL_CCMD_BLIT, 0, VIRGL_CMD_BLIT_SIZE),
+                  VIRGL_CMD_BLIT_S0_MASK(15), 0, 0,
+                  res->res_handle, 0, pipe_to_virgl_format(df), 0, 0, 0, res->width, res->height, 1,
+                  src, 0, pipe_to_virgl_format(sf), 0, 0, 0, res->width, res->height, 1
+               };
+               res->oh_uploaded = !virgl_vtest_submit_cmd(stream, cmd, sizeof cmd / sizeof *cmd);
+               return;
+            }
+            uint32_t cmd[] = {
+               VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, VIRGL_CMD_RESOURCE_COPY_REGION_SIZE),
+               res->res_handle, 0, 0, 0, 0, src, 0, 0, 0, 0, res->width, res->height, 1
+            };
+            res->oh_uploaded = !virgl_vtest_submit_cmd(stream, cmd, sizeof cmd / sizeof *cmd);
+            return;
+         }
+      }
+#endif
       struct pipe_box box;
+      // v0 uses the box origin on the host and an inline payload. A
+      // subrectangle with the old pitch would overrun the last source row.
+      unsigned pitch = right - left;
+      if (trim && pitch < row && pitch <= row - row/4) {
+         unsigned size = pitch * (end-first);
+         char *packed = malloc(size);
+         if (packed) {
+            for (unsigned y=first; y<end; ++y)
+               memcpy(packed+(y-first)*pitch, (char *)res->ptr+y*row+left, pitch);
+            struct virgl_vtest_winsys *ws = virgl_vtest_winsys(vws);
+            u_box_2d(left/bpp, first, pitch/bpp, end-first, &box);
+            int rc = virgl_vtest_send_transfer_put(ws, res->res_handle, 0, pitch, 0, &box, size, 0);
+            if (!rc)
+               rc = virgl_vtest_send_transfer_put_data(ws, packed, size);
+            free(packed);
+            res->oh_uploaded = rc == (int)size;
+            return;
+         }
+      }
       u_box_2d(0, first, res->width, end - first, &box);
       virgl_vtest_transfer_put(vws, res, &box, row, 0, first * row, 0);
       res->oh_uploaded = true;

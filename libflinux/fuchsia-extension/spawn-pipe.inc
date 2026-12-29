@@ -70,14 +70,23 @@ static void spawn_drop(zx_handle_t *h) {
 
 enum {
     RIGHTS_PIPE = 1, RIGHTS_STREAM, RIGHTS_EVENTFD, RIGHTS_MEMFD,
-    RIGHTS_DMA, RIGHTS_ASHMEM, RIGHTS_EPOLL, RIGHTS_PIDFD, RIGHTS_UNIX
+    RIGHTS_DMA, RIGHTS_ASHMEM, RIGHTS_EPOLL, RIGHTS_PIDFD, RIGHTS_UNIX, RIGHTS_FILE, RIGHTS_INET
 };
 #define RIGHTS_MAGIC 0x464c5254u
 #define RIGHTS_MAX 253
 struct rights_record {
-    uint64_t values[4];
-    struct peer_info peer;
-    struct guest_pidfd_ref pidfd;
+    union {
+        struct {
+            int64_t timeout[2];
+            unsigned unix_netns;
+            struct peer_info peer;
+            struct guest_pidfd_ref pidfd;
+        };
+        struct {
+            uint64_t size;
+            uint32_t mode, source, index, image;
+        } regular;
+    };
     char owner[128];
     unsigned magic, type, flags, kind, end;
     unsigned passcred, sndbuf, rcvbuf, handles;
@@ -159,6 +168,7 @@ static int rights_owner(int fd, char owner[128]) {
     strcpy(owner, domain);
     return 0;
 }
+#include "inet-shared.inc"
 static int rights_stage_one(int socket, int fd, uint64_t *ticket) {
     const struct file *file = by_fd(fd);
     if (!file)
@@ -172,8 +182,10 @@ static int rights_stage_one(int socket, int fd, uint64_t *ticket) {
         if (!handles[src].connected || (!handles[fd].pipe_end && !handles[src].spawn_control) ||
             handles[src].listener || handles[src].listening || handles[src].datagram)
             return -EOPNOTSUPP;
-    } else if (file != &event_node && !handles[fd].memfd && !ashmem_by_fd(fd) &&
-               !dma_by_fd(fd) && file != &epoll_node && file != &pidfd_node) {
+    } else if (file != &inet_socket_node && file != &event_node && !handles[fd].memfd && !ashmem_by_fd(fd) &&
+               !dma_by_fd(fd) && file != &epoll_node && file != &pidfd_node &&
+               !((file->mode >> 12) == 8 && !handles[fd].mount_file &&
+                 (backing(file) || guest_rom_file(file)))) {
         return -EOPNOTSUPP;
     }
     struct rights_record r = {.magic = RIGHTS_MAGIC, .flags = file_status(fd)};
@@ -181,70 +193,33 @@ static int rights_stage_one(int socket, int fd, uint64_t *ticket) {
     if (rc)
         return rc;
     zx_handle_t parts[3] = {0};
-    if (file == &socket_node && (handles[src].kind == 2 || handles[src].kind == 5 ||
-        handles[src].listener || handles[src].listening ||
-        (!handles[src].pipe_end && !handles[src].paired && handles[src].connected))) {
-        if (!handles[lead].event_state && (rc = create_description_state(lead)))
+    if (file == &inet_socket_node) {
+        r.type = RIGHTS_INET;
+        r.kind = handles[fd].kind;
+        r.handles = 3;
+        rc = inet_share_export(fd, parts);
+        if (rc)
             return rc;
-        atomic_store(&handles[lead].event_state->flags, r.flags);
-        r.type = RIGHTS_UNIX;
-        r.kind = handles[src].kind;
-        r.peer = handles[src].peer;
-        r.passcred = handles[lead].passcred;
-        r.sndbuf = handles[lead].sndbuf;
-        r.rcvbuf = handles[lead].rcvbuf;
-        r.values[0] = handles[lead].timeout[0];
-        r.values[1] = handles[lead].timeout[1];
-        unsigned mask = 0;
-        if (r.kind == 2 || r.kind == 5) {
-            r.end = 1;
-            if (handles[src].datagram) mask |= 1u;
-            if (handles[src].connected) mask |= 2u;
-        } else if (handles[src].listener) {
-            // Hub listener channels lack ZX_RIGHT_DUPLICATE; reject rights
-            // transfer explicitly rather than failing with ENOMEM.
-            return -EOPNOTSUPP;
-        } else {
-            r.end = 3;
-            if (handles[src].connected) mask |= 2u;
-            if (handles[src].spawn_control) mask |= 4u;
-        }
-        r.values[2] = mask;
-        r.values[3] = 0;
-        unsigned n = 0;
-        const zx_handle_t hv[4] = {handles[src].datagram, handles[src].connected,
-                                   handles[src].spawn_control, handles[src].listener};
-        for (unsigned b = 0; b < 4; ++b) {
-            if (mask & (1u << b)) {
-                if (zx_handle_duplicate(hv[b], ZX_RIGHT_SAME_RIGHTS, &parts[n])) {
-                    rc = -ENOMEM;
-                    break;
-                }
-                ++n;
-            }
-        }
-        if (!rc && zx_handle_duplicate(handles[lead].event_vmo, ZX_RIGHT_SAME_RIGHTS, &parts[n])) {
-            rc = -ENOMEM;
-            ++n; // include failed slot (0) in cleanup count
-        } else if (!rc) {
-            ++n;
-        }
-        r.handles = n;
-        if (!rc && r.handles > 3)
-            rc = -EOPNOTSUPP;
     } else if (file == &socket_node) {
+        // Every socketpair uses a stream of data plus a datagram channel for
+        // frame lengths and SCM_RIGHTS, including DGRAM and SEQPACKET pairs.
+        // A connected pathname socket also uses both but is not a pair.
+        if (handles[src].kind != 1 && handles[src].kind != 5 &&
+            !(handles[src].paired && handles[src].kind == 2))
+            return -EOPNOTSUPP;
         if (!handles[lead].event_state && (rc = create_description_state(lead)))
             return rc;
         atomic_store(&handles[lead].event_state->flags, r.flags);
-        r.type = handles[fd].pipe_end ? RIGHTS_PIPE : RIGHTS_STREAM;
+        r.type = handles[fd].pipe_end ? RIGHTS_PIPE :
+                 handles[src].paired ? RIGHTS_STREAM : RIGHTS_UNIX;
         r.end = handles[fd].pipe_end;
         r.kind = handles[src].kind;
         r.peer = handles[src].peer;
         r.passcred = handles[lead].passcred;
         r.sndbuf = handles[lead].sndbuf;
         r.rcvbuf = handles[lead].rcvbuf;
-        r.values[0] = handles[lead].timeout[0];
-        r.values[1] = handles[lead].timeout[1];
+        r.unix_netns = handles[lead].unix_netns;
+        memcpy(r.timeout, handles[lead].timeout, sizeof r.timeout);
         zx_rights_t rights = r.end ? ZX_RIGHT_TRANSFER | ZX_RIGHT_DUPLICATE | ZX_RIGHT_WAIT |
             ZX_RIGHT_INSPECT | (r.end == 1 ? ZX_RIGHT_READ : ZX_RIGHT_WRITE) : ZX_RIGHT_SAME_RIGHTS;
         if (r.end) {
@@ -306,7 +281,24 @@ static int rights_stage_one(int socket, int fd, uint64_t *ticket) {
             rc = -ENOMEM;
         r.handles = 2;
     } else {
-        return -EOPNOTSUPP;
+        // Use the same inode and shared open description as Binder. The helper
+        // owns partial duplicates on failure, escrow takes both on success.
+        struct binder_fd_metadata meta = {0};
+        rc = binder_shared_export(fd, &meta, parts);
+        if (rc)
+            return rc;
+        if (meta.kind != FL_BUFFER_FILE) {
+            zx_handle_close_many(parts, 3);
+            return -EOPNOTSUPP;
+        }
+        r.type = RIGHTS_FILE;
+        r.flags = meta.flags;
+        r.handles = 2;
+        r.regular.size = meta.file_size;
+        r.regular.mode = meta.file_mode;
+        r.regular.source = meta.file_src;
+        r.regular.index = meta.rom_index;
+        r.regular.image = meta.rom_image;
     }
     if (rc) {
         zx_handle_close_many(parts, 3);
@@ -334,6 +326,26 @@ static void rights_abort(int socket, struct rights_envelope *pending) {
     for (unsigned i = 0; i < pending->count; ++i)
         hub_cancel(handles[socket].connected, pending->ticket[i]);
 }
+// Identify unsupported descriptor classes without exposing file names or payloads.
+static void rights_unsupported_note(int socket, int fd, int type) {
+    static _Atomic unsigned samples;
+    unsigned n = atomic_fetch_add_explicit(&samples, 1, memory_order_relaxed);
+    if (n >= 16)
+        return;
+    unsigned pid, uid, gid;
+    guest_ids(&pid, &uid, &gid);
+    const struct file *f = fd < 0 ? NULL : by_fd(fd);
+    const char *kind = fd < 0 ? "cmsg" : !f || f == &linux_slot ? "linux" :
+        guest_path_fd(fd) ? "path" : f == &inet_socket_node ? "inet" :
+        f == &socket_node ? "unix" : "other";
+    char line[136];
+    int len = snprintf(line, sizeof line,
+        "FL_RIGHTS_UNSUPPORTED pid=%u socket=%d type=%d fd=%d kind=%s mode=%o n=%u\n",
+        pid, socket, type, fd, kind, f ? (unsigned)f->mode & 0170000u : 0u, n + 1);
+    if (len > 0 && (size_t)len < sizeof line)
+        zx_debug_write(line, (size_t)len);
+}
+
 static struct rights_envelope *rights_prepare_send(int socket, const struct message *m, int *error) {
     *error = 0;
     struct rights_envelope *pending = calloc(1, sizeof *pending);
@@ -362,8 +374,10 @@ static struct rights_envelope *rights_prepare_send(int socket, const struct mess
         if (next < offset || next > m->controllen + 7)
             goto invalid;
         if (c.level == 1) {
-            if (c.type != 1)
+            if (c.type != 1) {
+                rights_unsupported_note(socket, -1, c.type);
                 goto unsupported;
+            }
             size_t bytes = c.len - 16;
             if (bytes % sizeof(int) || bytes / sizeof(int) > RIGHTS_MAX - pending->count)
                 goto invalid;
@@ -373,6 +387,8 @@ static struct rights_envelope *rights_prepare_send(int socket, const struct mess
                     goto fault;
                 int rc = rights_stage_one(socket, fd, &pending->ticket[pending->count]);
                 if (rc) {
+                    if (rc == -EOPNOTSUPP)
+                        rights_unsupported_note(socket, fd, c.type);
                     rights_abort(socket, pending);
                     free(pending);
                     *error = rc;
@@ -535,26 +551,43 @@ static int rights_import(const struct rights_record *r, zx_handle_t parts[3], un
         return -EACCES;
     int fd = -1, rc = 0;
     switch (r->type) {
-    case RIGHTS_PIPE:
-    case RIGHTS_STREAM: {
-        zx_info_handle_basic_t basic;
-        if ((r->type == RIGHTS_PIPE && r->handles != 2) ||
-            (r->type == RIGHTS_STREAM && r->handles != 3) ||
-            (r->type == RIGHTS_PIPE && r->end > 2) ||
-            (r->type == RIGHTS_STREAM && r->end) || r->kind != 1 || (r->flags & 3) == 3 ||
-            zx_object_get_info(parts[0], ZX_INFO_HANDLE_BASIC, &basic, sizeof basic, NULL, NULL) ||
-            basic.type != ZX_OBJ_TYPE_SOCKET ||
-            (r->type == RIGHTS_STREAM &&
-             (zx_object_get_info(parts[1], ZX_INFO_HANDLE_BASIC, &basic, sizeof basic, NULL, NULL) ||
-              basic.type != ZX_OBJ_TYPE_SOCKET)))
+    case RIGHTS_INET:
+        if (r->handles != 3 || (r->flags & 3) != 2)
             return -EINVAL;
-        fd = new_socket(1 | (r->flags & 0x800));
+        fd = fd_find(3, 0);
+        if ((unsigned)fd >= guest_nofile_limit())
+            return -EMFILE;
+        rc = inet_share_import(fd, r->kind, r->owner, parts);
+        if (rc)
+            return rc;
+        parts[0] = parts[1] = parts[2] = 0;
+        break;
+    case RIGHTS_PIPE:
+    case RIGHTS_UNIX:
+    case RIGHTS_STREAM: {
+        int pipe = r->type == RIGHTS_PIPE;
+        int pair = r->type == RIGHTS_STREAM;
+        if (pipe) {
+            if (r->handles != 2 || r->kind != 1 || !r->end || r->end > 2 ||
+                (r->flags & 3) != r->end - 1)
+                return -EINVAL;
+        } else if (r->handles != 3 || r->end || (r->flags & 3) != 2 ||
+                   (r->kind != 1 && r->kind != 5 && !(pair && r->kind == 2))) {
+            return -EINVAL;
+        }
+        for (unsigned i = 0; i < r->handles; ++i) {
+            zx_info_handle_basic_t basic;
+            if (zx_object_get_info(parts[i], ZX_INFO_HANDLE_BASIC, &basic, sizeof basic, NULL, NULL) ||
+                basic.type != (i + 1 == r->handles ? ZX_OBJ_TYPE_VMO : ZX_OBJ_TYPE_SOCKET))
+                return -EINVAL;
+        }
+        fd = new_socket((int)r->kind | (r->flags & 0x800));
         if (fd < 0)
             return fd;
         handles[fd].connected = parts[0];
         parts[0] = 0;
         unsigned state = 1;
-        if (r->type == RIGHTS_STREAM) {
+        if (!pipe) {
             handles[fd].spawn_control = parts[1];
             parts[1] = 0;
             state = 2;
@@ -564,73 +597,18 @@ static int rights_import(const struct rights_record *r, zx_handle_t parts[3], un
             break;
         parts[state] = 0;
         handles[fd].pipe_end = r->end;
-        handles[fd].paired = r->type == RIGHTS_STREAM;
+        handles[fd].paired = pair;
         handles[fd].kind = r->kind;
         handles[fd].flags = r->flags;
         handles[fd].peer = r->peer;
         handles[fd].passcred = r->passcred;
         handles[fd].sndbuf = r->sndbuf;
         handles[fd].rcvbuf = r->rcvbuf;
-        handles[fd].timeout[0] = r->values[0];
-        handles[fd].timeout[1] = r->values[1];
+        handles[fd].unix_netns = r->unix_netns;
+        memcpy(handles[fd].timeout, r->timeout, sizeof r->timeout);
         strcpy(handles[fd].buffer_owner, r->owner);
         atomic_store(&handles[fd].event_state->flags, r->flags);
         parts[0] = parts[1] = parts[2] = 0;
-        break;
-    }
-    case RIGHTS_UNIX: {
-        if ((r->end != 1 && r->end != 2 && r->end != 3) ||
-            (r->kind != 1 && r->kind != 2 && r->kind != 5) || r->values[2] > 15)
-            return -EINVAL;
-        unsigned mask = (unsigned)r->values[2];
-        if ((r->end == 1 && (mask & ~3u)) ||
-            (r->end == 2 && mask != 8u) ||
-            (r->end == 3 && ((mask & ~6u) || !(mask & 2u))) ||
-            r->handles != (unsigned)__builtin_popcount(mask) + 1u || r->handles > 3)
-            return -EINVAL;
-        unsigned k = 0;
-        for (unsigned b = 0; b < 4; ++b) {
-            if (!(mask & (1u << b)))
-                continue;
-            zx_info_handle_basic_t basic;
-            if (zx_object_get_info(parts[k], ZX_INFO_HANDLE_BASIC, &basic, sizeof basic, NULL, NULL) ||
-                basic.type != (b == 3 ? ZX_OBJ_TYPE_CHANNEL : ZX_OBJ_TYPE_SOCKET))
-                return -EINVAL;
-            ++k;
-        }
-        zx_info_handle_basic_t basic;
-        if (zx_object_get_info(parts[r->handles - 1], ZX_INFO_HANDLE_BASIC, &basic, sizeof basic, NULL, NULL) ||
-            basic.type != ZX_OBJ_TYPE_VMO)
-            return -EINVAL;
-        fd = new_socket((int)r->kind | (r->flags & 0x800));
-        if (fd < 0)
-            return fd;
-        k = 0;
-        for (unsigned b = 0; b < 4; ++b) {
-            if (!(mask & (1u << b)))
-                continue;
-            if (b == 0) handles[fd].datagram = parts[k];
-            else if (b == 1) handles[fd].connected = parts[k];
-            else if (b == 2) handles[fd].spawn_control = parts[k];
-            else if (b == 3) handles[fd].listener = parts[k];
-            parts[k] = 0;
-            ++k;
-        }
-        rc = attach_event_state(fd, parts[r->handles - 1]);
-        if (rc)
-            break;
-        parts[r->handles - 1] = 0;
-        handles[fd].flags = r->flags;
-        handles[fd].kind = r->kind;
-        handles[fd].listening = r->end == 2;
-        handles[fd].peer = r->peer;
-        handles[fd].passcred = r->passcred;
-        handles[fd].sndbuf = r->sndbuf;
-        handles[fd].rcvbuf = r->rcvbuf;
-        handles[fd].timeout[0] = r->values[0];
-        handles[fd].timeout[1] = r->values[1];
-        strcpy(handles[fd].buffer_owner, r->owner);
-        atomic_store(&handles[fd].event_state->flags, r->flags);
         break;
     }
     case RIGHTS_EVENTFD: {
@@ -653,6 +631,28 @@ static int rights_import(const struct rights_record *r, zx_handle_t parts[3], un
             strcpy(handles[fd].buffer_owner, r->owner);
             fd_set_file(fd, &event_node);
         }
+        break;
+    }
+    case RIGHTS_FILE: {
+        if (r->handles != 2 || r->flags > 2 || (r->regular.mode >> 12) != 8 ||
+            (r->regular.source != 1 && r->regular.source != 2) ||
+            (r->regular.source == 2 && r->flags))
+            return -EINVAL;
+        fd = fd_find(3, 0);
+        if ((unsigned)fd >= guest_nofile_limit())
+            return -EMFILE;
+        struct binder_fd_metadata meta = {
+            .kind = FL_BUFFER_FILE, .flags = r->flags,
+            .file_size = r->regular.size, .file_mode = r->regular.mode,
+            .file_src = r->regular.source, .rom_index = r->regular.index,
+            .rom_image = r->regular.image, .rom_size = r->regular.size
+        };
+        strcpy(meta.owner, r->owner);
+        rc = binder_shared_import(fd, &meta, parts);
+        if (rc < 0)
+            return rc;
+        parts[0] = parts[1] = 0;
+        rc = 0;
         break;
     }
     case RIGHTS_MEMFD:
@@ -789,8 +789,10 @@ static int rights_receive(int socket, struct message *m, size_t room, unsigned f
         }
         zx_handle_close_many(parts, 3);
         if (fd < 0) {
-            rc = fd;
-            break;
+            /* Linux scm_detach_fds stops at the first rejected file.
+             * Deliver the payload and prefix, discard the remaining tickets. */
+            fit = n;
+            continue;
         }
         installed[n++] = fd;
     }

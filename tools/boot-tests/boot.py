@@ -1,6 +1,7 @@
 """Run an isolated ARM64 Fuchsia userboot test without attaching host disks."""
 from pathlib import Path
 from contextlib import nullcontext
+from qemu_network import network_args
 from accelerator import backend
 from boot_watch import BootFailure, run_serial
 import subprocess, sys, os, re, time, struct, tempfile, hashlib
@@ -144,7 +145,11 @@ epoch = int(time.time())
 if name == 'fl-init':
     if ota and not native_nearlink:
         # QEMU virt exposes no NearLink controller. Retain the source image.
-        (out / 'qemu-virt.bin').write_bytes(b'1')
+        # Preserve the emulator profile for services needing factory credentials.
+        model = os.environ.get('FL_QEMU_MODEL', 'emulator')
+        if model not in ('emulator', 'virt'):
+            sys.exit('FL_QEMU_MODEL must be emulator or virt')
+        (out / 'qemu-virt.bin').write_bytes(b'2' if model == 'virt' else b'1')
         extra += ['-e', 'data/qemu-virt.bin=qemu-virt.bin']
     (out/'rtc.bin').write_bytes(struct.pack('<Q', epoch))
     extra += ['-e', 'data/rtc.bin=rtc.bin']
@@ -236,12 +241,6 @@ with tempfile.TemporaryDirectory() as tmp:
         from virt_codec import codec_image
         overlay = Path(tmp) / 'virt-codec.root'
         codec_image(out, base / 'codec/ohos/libomx_audio_codec.z.so', overlay)
-        if os.environ.get('FL_OOBE_SKIP_ACTIVATION', '1') != '0':
-            from oobe_overlay import add_overlay_rows
-            chained = Path(tmp) / 'virt-oobe.root'
-            add_overlay_rows(overlay, chained)
-            overlay = chained
-            print('QEMU OOBE skips activation/account-login/clouddrive/quick_setup pages via oobe_page.json', flush=True)
         extra[extra.index('data/harmony.root=harmony.root')] = f'data/harmony.root={overlay}'
         print('QEMU HDF binds VDEC/VENC device paths and software AVC/HEVC encoders', flush=True)
     hw_args_file = Path(tmp) / 'hw-boot-args'
@@ -323,7 +322,6 @@ if '--gpu-probe' in sys.argv:
     graphics += ['-device','virtio-gpu-device']
 if trace_port:
     graphics[graphics.index('-serial') + 1] = 'file:uart.log'
-from qemu_network import network_args
 network = network_args(os.getenv('FL_VNET', 'none'), integrated, smoke)
 log = out/(artifact+'.log')
 try:

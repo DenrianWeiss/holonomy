@@ -7,7 +7,7 @@ probe_flags=()
 drivers=softpipe
 flags=-DFL_STANDALONE_ICD
 variant=softpipe
-if [[ ${1:-} == --virgl || ${1:-} == --virgl-rs || ${1:-} == --virgl-rs-zlib || ${1:-} == --virgl-rs-zlib2 || ${1:-} == --virgl-rs-lz4 ]]; then
+if [[ ${1:-} == --virgl || ${1:-} == --virgl-rs || ${1:-} == --virgl-rs-zlib || ${1:-} == --virgl-rs-zlib2 || ${1:-} == --virgl-rs-lz4 || ${1:-} == --virgl-rs-delta || ${1:-} == --virgl-rs-duplex || ${1:-} == --virgl-rs-sparse ]]; then
     variant=${1#--}
     base=out/egl-virgl
     jobs=3
@@ -15,7 +15,7 @@ if [[ ${1:-} == --virgl || ${1:-} == --virgl-rs || ${1:-} == --virgl-rs-zlib || 
     drivers=softpipe,virgl
     flags="-DFL_STANDALONE_ICD -DFL_EGL_BOOT_TRACE=1"
 elif (( $# )); then
-    echo "Usage: $0 [--virgl|--virgl-rs|--virgl-rs-zlib|--virgl-rs-zlib2|--virgl-rs-lz4]" >&2
+    echo "Usage: $0 [--virgl|--virgl-rs|--virgl-rs-zlib|--virgl-rs-zlib2|--virgl-rs-lz4|--virgl-rs-delta|--virgl-rs-duplex|--virgl-rs-sparse]" >&2
     exit 2
 fi
 OH=${OH:-/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native}

@@ -4,7 +4,7 @@
 // creator at socketpair time, not the process holding the other end now.
 struct fork_pair_fd {
     unsigned fd, flags, cloexec, passcred, sndbuf, rcvbuf, pipe_end, leader;
-    unsigned event, semaphore, epoll, watches, memfd, netlink_kind, nl_port;
+    unsigned event, semaphore, epoll, watches, memfd, netlink_kind, nl_port, kind, unix_netns;
     char buffer_owner[128];
     int64_t timeout[2];
     struct peer_info peer;
@@ -170,21 +170,29 @@ static int snapshot_inet(zx_handle_t channel, unsigned fd) {
         .fd = fd, .leader = h->snapshot_leader - 1, .flags = file_status(fd),
         .cloexec = handles[fd].cloexec, .magic = INET_FORK_MAGIC,
         .kind = handles[fd].kind,
-        .timeout = {(uint64_t)h->timeout[0], (uint64_t)h->timeout[1]},
+        .timeout = {(uint64_t)inet_timeout_load(desc, 0), (uint64_t)inet_timeout_load(desc, 1)},
     };
-    zx_handle_t parts[2];
-    int rc = inet_clone_channel(handles[fd].inet_ch, &parts[0]);
+    // Preserve the record size. Only the first descriptor needs a state VMO.
+    zx_handle_t parts[3] = {0};
+    int rc = inet_share_export(fd, parts);
     if (rc)
         return rc;
-    rc = zx_handle_duplicate(handles[fd].event, ZX_RIGHT_SAME_RIGHTS, &parts[1]);
-    if (rc) {
-        zx_handle_close(parts[0]);
-        return rc;
-    }
-    return zx_channel_write(channel, 0, &m, sizeof m, parts, 2);
+    if (m.leader != fd)
+        zx_handle_close(parts[2]);
+    return zx_channel_write(channel, 0, &m, sizeof m, parts, m.leader == fd ? 3 : 2);
 }
 static int inherit_inet(const struct inet_fork_fd *m, zx_handle_t *parts, unsigned n) {
     zx_info_handle_basic_t ci, ei;
+    if (m->magic == INET_FORK_MAGIC && n == 3 && m->leader == m->fd &&
+        m->fd < MAXFD && !handles[m->fd].file) {
+        int rc = inet_share_import(m->fd, m->kind, NULL, parts);
+        if (rc)
+            return rc;
+        if (m->fd < 3)
+            redirected[m->fd] = 1;
+        handles[m->fd].cloexec = m->cloexec;
+        return 0;
+    }
     if (m->magic != INET_FORK_MAGIC || n != 2 || m->fd >= MAXFD || m->leader > m->fd ||
         handles[m->fd].file ||
         zx_object_get_info(parts[0], ZX_INFO_HANDLE_BASIC, &ci, sizeof ci, NULL, NULL) ||
@@ -202,6 +210,9 @@ static int inherit_inet(const struct inet_fork_fd *m, zx_handle_t *parts, unsign
     if (fd < 3)
         redirected[fd] = 1;
     fd_set_file(fd, &inet_socket_node);
+    inet_fd_fam[fd] = m->leader == fd ? 0 : inet_fd_fam[m->leader];
+    if (m->leader != fd)
+        strcpy(handles[fd].buffer_owner, handles[m->leader].buffer_owner);
     handles[fd].inet_ch = parts[0];
     handles[fd].event = parts[1];
     handles[fd].flags = m->flags;
@@ -223,7 +234,7 @@ struct unix_fork_fd {
     unsigned magic, fd, leader, kind, flags, cloexec, mask;
     unsigned listening, spawn_side, connected_hilog, mode, uid, gid;
     unsigned passcred, sndbuf, rcvbuf, length, reserved;
-    unsigned rd_shutdown, wr_shutdown;
+    unsigned rd_shutdown, wr_shutdown, unix_netns;
     int64_t timeout[2];
     struct peer_info peer;
     char address[108];
@@ -272,7 +283,7 @@ static int snapshot_unix_sock(zx_handle_t channel, unsigned fd) {
         length = sizeof ((struct unix_fork_fd *)0)->address;
     struct unix_fork_fd m = {
         .magic = UNIX_FORK_MAGIC, .fd = fd, .leader = h->snapshot_leader - 1,
-        .kind = handles[fd].kind, .flags = file_status(fd),
+        .kind = handles[fd].kind, .unix_netns = h->unix_netns, .flags = file_status(fd),
         .cloexec = handles[fd].cloexec, .mask = mask,
         .listening = handles[fd].listening, .reserved = listener_attach, .spawn_side = handles[fd].spawn_side,
         .connected_hilog = handles[fd].connected_hilog, .mode = handles[fd].mode,
@@ -341,6 +352,7 @@ static int inherit_unix_sock(const struct unix_fork_fd *m, zx_handle_t *parts, u
     handles[fd].flags = m->flags;
     handles[fd].cloexec = m->cloexec;
     handles[fd].listening = m->listening;
+    handles[fd].unix_netns = m->unix_netns;
     handles[fd].spawn_side = m->spawn_side;
     handles[fd].connected_hilog = m->connected_hilog;
     handles[fd].mode = m->mode;
@@ -360,7 +372,7 @@ static int inherit_unix_sock(const struct unix_fork_fd *m, zx_handle_t *parts, u
     handles[fd].buffer_owner[sizeof handles[fd].buffer_owner - 1] = 0;
     if ((m->reserved & 1u) && handles[fd].listening && !handles[fd].listener) {
         char key[110], norm_path[512];
-        int krc = unix_datagram_addr_key((const unsigned char *)m->address, m->length, key, norm_path);
+        int krc = unix_datagram_addr_key(m->unix_netns, (const unsigned char *)m->address, m->length, key, norm_path);
         zx_handle_t lh = krc ? 0 : hub_listener_attach(key);
         if (lh)
             handles[fd].listener = lh;
@@ -407,6 +419,7 @@ int snapshot_socketpairs(zx_handle_t channel, unsigned *count) {
             handles[desc].snapshot_leader = fd + 1;
         struct fork_pair_fd meta = {
             .fd = fd, .leader = handles[desc].snapshot_leader - 1, .pipe_end = handles[fd].pipe_end,
+            .kind = handles[desc].kind, .unix_netns = handles[desc].unix_netns,
             .flags = file_status(fd), .cloexec = handles[fd].cloexec,
             .passcred = handles[desc].passcred, .sndbuf = handles[desc].sndbuf,
             .rcvbuf = handles[desc].rcvbuf, .peer = handles[fd].peer,
@@ -623,6 +636,7 @@ int inherit_socketpairs(zx_handle_t channel, unsigned count) {
         zx_handle_t socket = parts[0];
         zx_info_handle_basic_t info, control;
         if (meta.pipe_end > 2 || meta.buffer_owner[127] ||
+            (!meta.pipe_end && meta.kind != 1 && meta.kind != 2 && meta.kind != 5) ||
             (!meta.pipe_end &&
              (zx_object_get_info(parts[1], ZX_INFO_HANDLE_BASIC, &control, sizeof control, NULL, NULL) ||
               control.type != ZX_OBJ_TYPE_SOCKET)) ||
@@ -677,7 +691,8 @@ int inherit_socketpairs(zx_handle_t channel, unsigned count) {
         handles[fd].spawn_control = parts[1];
         parts[1] = 0;
         fd_set_file(fd, &socket_node);
-        handles[fd].kind = 1;
+        handles[fd].kind = meta.kind;
+        handles[fd].unix_netns = meta.unix_netns;
         handles[fd].paired = !meta.pipe_end;
         handles[fd].pipe_end = meta.pipe_end;
         strcpy(handles[fd].buffer_owner, meta.buffer_owner);

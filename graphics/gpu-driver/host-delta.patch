@@ -1,0 +1,98 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -157,6 +157,9 @@
+    bool zlib_readback;
+    unsigned zlib_transfers;
+    bool lz4;
++   bool delta;
++   uint8_t *previous;
++   uint32_t previous_size;
+    bool zlib_upload;
+    unsigned zlib_uploads;
+ 
+@@ -729,6 +732,8 @@
+    ctx->out_fd = out_fd;
+ 
+    ctx->debug_name = NULL;
++   ctx->previous = NULL;
++   ctx->previous_size = 0;
+    /* By default we support version 0 unless VCMD_PROTOCOL_VERSION is sent */
+    ctx->protocol_version = 0;
+    ctx->capset_id = 0;
+@@ -778,10 +783,13 @@
+ 
+    ctx->debug_name = vtestname;
+    const char *enabled = getenv("FL_VTEST_ZLIB");
+-   bool duplex = enabled && (!strcmp(enabled, "2") || !strcmp(enabled, "3"));
+-   ctx->lz4 = enabled && !strcmp(enabled, "3") && !strcmp(vtestname, "fl-rs-lz4-v0");
++   bool delta = enabled && !strcmp(enabled, "4");
++   bool lz4 = delta || (enabled && !strcmp(enabled, "3"));
++   bool duplex = lz4 || (enabled && !strcmp(enabled, "2"));
++   ctx->delta = delta && !strcmp(vtestname, "fl-rs-delta-v0");
++   ctx->lz4 = ctx->delta || (lz4 && !strcmp(vtestname, "fl-rs-lz4-v0"));
+    if (ctx->lz4)
+-      fprintf(stderr, "FL_VTEST_CODEC lz4\n");
++      fprintf(stderr, "FL_VTEST_CODEC %s\n", ctx->delta ? "delta" : "lz4");
+    ctx->zlib_upload = ctx->lz4 || (duplex && !strcmp(vtestname, "fl-rs-zlib2-v0"));
+    ctx->zlib_readback = ctx->zlib_upload ||
+       ((duplex || (enabled && !strcmp(enabled, "1"))) && !strcmp(vtestname, "fl-rs-zlib-v0"));
+@@ -854,6 +862,7 @@
+    threadpool_fini(&ctx->drm_sync_wait_pool);
+ #endif
+ 
++   free(ctx->previous);
+    free(ctx->debug_name);
+    if (ctx->context_initialized)
+       virgl_renderer_context_destroy(ctx->ctx_id);
+@@ -1602,15 +1611,49 @@
+    uint8_t *packet = malloc(4 + size);
+    uLongf n = size;
+    bool compressed = false;
+-   if (packet && ctx->lz4) {
++   /* History belongs to one serialized v0 stream. Small texture reads
++    * must not evict the scanout. Bit 31 denotes XOR, length zero repeats. */
++   bool frame = ctx->delta && (size == 8294400 || size == 14745600);
++   uint32_t flag = 0;
++   if (frame && ctx->previous_size == size && ctx->previous && packet) {
++      if (!memcmp(ctx->previous, data, size)) {
++         free(packet);
++         raw[3] = 0x80;
++         return vtest_block_write(ctx->out_fd, raw, 4);
++      }
++      for (uint32_t i = 0; i < size; ++i)
++         ctx->previous[i] ^= ((uint8_t *)data)[i];
++      n = LZ4_compress_default((char *)ctx->previous, (char *)packet + 4, size, size);
++      compressed = n > 0;
++      flag = 0x80000000u;
++      if (!compressed || n > size / 8) {
++         int full = LZ4_compress_default(data, (char *)ctx->previous, size,
++                                         compressed ? (int)n : (int)size);
++         if (full > 0) {
++            memcpy(packet + 4, ctx->previous, full);
++            n = full;
++            compressed = true;
++            flag = 0;
++         }
++      }
++   } else if (packet && ctx->lz4) {
+       n = LZ4_compress_default(data, (char *)packet + 4, size, size);
+       compressed = n > 0;
+    } else if (packet) {
+       compressed = compress2(packet + 4, &n, data, size, 1) == Z_OK;
+    }
++   if (frame) {
++      if (ctx->previous_size != size) {
++         free(ctx->previous);
++         ctx->previous = malloc(size);
++         ctx->previous_size = ctx->previous ? size : 0;
++      }
++      if (ctx->previous)
++         memcpy(ctx->previous, data, size);
++   }
+    if (compressed && n < size) {
+       for (unsigned i = 0; i < 4; ++i)
+-         packet[i] = (uint8_t)(n >> (8 * i));
++         packet[i] = (uint8_t)((n | flag) >> (8 * i));
+       ret = vtest_block_write(ctx->out_fd, packet, (int)n + 4);
+    } else {
+       n = 0;

@@ -1408,6 +1408,16 @@ static long exchange(uint64_t *io, struct received *r) {
                                   p->tx.size, p->tx.offset_size, p->tx.flags, p->ticket);
 #endif
         int delivered = deliver(p, 0x80407203, io, r);
+        if (request_code == 0x14 && !strncmp(p->domain,"u:r:foundation:s0",sizeof p->domain)) {
+            static unsigned count;
+            if (count++ < 32) {
+                int status = 0;
+                if (p->tx.size >= 4)
+                    memcpy(&status,p->body,4);
+                TRACE("FL_WEB_RPC pid=%u from=%u code=%x bytes=%lu status=%d delivery=%d\n",
+                      pid,p->tx.pid,request_code,p->tx.size,status,delivered);
+            }
+        }
         if (app_client[depth]) {
             zx_time_t begin = app_client[depth], end = zx_clock_get_monotonic();
             app_client[depth] = 0;

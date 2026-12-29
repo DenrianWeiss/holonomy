@@ -172,20 +172,12 @@ static int install_source_valid(const struct file *file, int i, zx_koid_t koid,
 // with the descriptor gate held, including after an unlocked RPC returns.
 struct install_kstat_entry {
     zx_koid_t koid;
-    uint64_t size, path_hash;
+    uint64_t size;
+    char path[512];
     unsigned slot;
     struct hub_pin metadata;
 };
 static struct install_kstat_entry install_kstat_cache[256];
-
-static uint64_t install_path_hash(const char *path) {
-    uint64_t h = 1469598103934665603ULL;
-    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
-        h ^= *p;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 static int install_pin_snapshot(const struct file *file, int refresh, int *fresh,
                                 const struct hub_pin *committed) {
@@ -319,23 +311,22 @@ static int install_stat_snapshot(const struct file *file, struct hub_pin *st) {
     int ready = install_snapshot_ready(i, file);
     if (ready)
         return ready;
-    zx_koid_t koid = install_vmo_koid(params[i].vmo);
-    uint64_t size = file->size;
+    // Capture type, identity, path and length once under the gate. Avoid a
+    // second handle query on a miss and compare the actual cached name.
+    zx_koid_t koid;
+    uint64_t size;
     char path[512];
-    strcpy(path, file->path);
-    uint64_t path_hash = install_path_hash(path);
-    if (koid) {
-        struct install_kstat_entry *entry = &install_kstat_cache[i & 255];
-        if (entry->koid == koid && entry->size == size && entry->path_hash == path_hash &&
-            entry->slot == (unsigned)i && entry->metadata.object &&
-            !strcmp(file->path, path)) {
-            *st = entry->metadata;
-            return 0;
-        }
-    }
     zx_handle_t borrowed = install_source_locked(i, &koid, &size, path);
+    if (!borrowed || !koid)
+        return -EIO;
+    struct install_kstat_entry *entry = &install_kstat_cache[i & 255];
+    if (entry->koid == koid && entry->size == size &&
+        entry->slot == (unsigned)i && entry->metadata.object && !strcmp(entry->path, path)) {
+        *st = entry->metadata;
+        return 0;
+    }
     zx_handle_t source = 0;
-    if (!borrowed || zx_handle_duplicate(borrowed, ZX_RIGHT_SAME_RIGHTS, &source))
+    if (zx_handle_duplicate(borrowed, ZX_RIGHT_SAME_RIGHTS, &source))
         return -EIO;
     // Like a revalidated stat lookup, repeat a stale metadata read once.
     // Hold the same source reference across both RPCs. Never retry a seal,
@@ -411,8 +402,11 @@ static int install_stat_snapshot(const struct file *file, struct hub_pin *st) {
     if (metadata.attributes & FL_VERITY_BIT)
         return pin_install_file(file, 0);
     metadata.vmo = 0;
-    install_kstat_cache[i & 255] = (struct install_kstat_entry){
-        koid, size, install_path_hash(path), (unsigned)i, metadata};
+    entry->koid = koid;
+    entry->size = size;
+    entry->slot = (unsigned)i;
+    strcpy(entry->path, path);
+    entry->metadata = metadata;
     *st = metadata;
     static unsigned count;
     static uint64_t bytes;

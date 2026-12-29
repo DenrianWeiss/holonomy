@@ -220,7 +220,7 @@ static int unix_normalize_abs_path(const char *in, char out[512]) {
 // they can never collide with pathname keys, which all start with '/'. The
 // guest-visible getsockname/recvfrom bytes come from handles[].address, never
 // from this internal key.
-static void unix_abstract_key(const unsigned char *sun_path, size_t sun_path_len,
+static void unix_abstract_key(unsigned netns, const unsigned char *sun_path, size_t sun_path_len,
                               char key[110]) {
     uint64_t h1 = 14695981039346656037ULL;
     uint64_t h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
@@ -234,18 +234,19 @@ static void unix_abstract_key(const unsigned char *sun_path, size_t sun_path_len
     h1 *= 1099511628211ULL;
     h2 ^= (uint64_t)sun_path_len * 0x517cc1b727220a95ULL;
     h2 *= 0x5bd1e9955bd1e995ULL;
-    snprintf(key, 110, "@abs/%016llx%016llx/%lu", (unsigned long long)h1,
+    unsigned prefix = netns ? (unsigned)snprintf(key, 110, "@net/%08x/", netns) : 0;
+    snprintf(key + prefix, 110 - prefix, "@abs/%016llx%016llx/%lu", (unsigned long long)h1,
              (unsigned long long)h2, (unsigned long)sun_path_len);
 }
 
 // Resolve a datagram sun_path (raw_len = addrlen - offsetof(sun_path)) into a
 // hub lookup key plus the printable path/identifier used for policy and logs.
-static int unix_datagram_addr_key(const unsigned char *sun_path, size_t raw_len,
+static int unix_datagram_addr_key(unsigned netns, const unsigned char *sun_path, size_t raw_len,
                                   char key[110], char path_out[512]) {
     if (raw_len < 1 || raw_len > 108)
         return -22;
     if (!sun_path[0]) {
-        unix_abstract_key(sun_path, raw_len, key);
+        unix_abstract_key(netns, sun_path, raw_len, key);
         size_t n = raw_len - 1;
         if (n > 12)
             n = 12;
@@ -306,7 +307,7 @@ static int unix_dgram_autobind(unsigned fd) {
         path[4] = hex[(v >> 4) & 15];
         path[5] = hex[v & 15];
         char key[110];
-        unix_abstract_key(path, sizeof path, key);
+        unix_abstract_key(handles[d].unix_netns, path, sizeof path, key);
         zx_handle_t h = hub_endpoint(key, 1);
         if (!h)
             continue;
@@ -540,7 +541,7 @@ static long datagram_one(int fd, long nr, uint64_t *x) {
             return -14;
         if (addr[0] != 1 || addr[1])
             return -97;
-        int arc = unix_datagram_addr_key((const unsigned char *)addr + 2, len - 2, dest_key, dest_path);
+        int arc = unix_datagram_addr_key(handles[fd].unix_netns, (const unsigned char *)addr + 2, len - 2, dest_key, dest_path);
         if (arc)
             return arc;
     } else if (!h && reading) {

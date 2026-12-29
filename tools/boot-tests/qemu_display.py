@@ -2,7 +2,8 @@
 def integrated_size(base):
     mode = (base / 'integrated-display.h').read_text().strip()
     return {'#define FL_GUIDE_DISPLAY 0': (1024, 600),
-            '#define FL_GUIDE_DISPLAY 1': (2560, 1440)}[mode]
+            '#define FL_GUIDE_DISPLAY 1': (2560, 1440),
+            '#define FL_GUIDE_DISPLAY 2': (1920, 1080)}[mode]
 
 
 def graphics_args(name, *, window, capture, virtgpu, size=(1024, 600)):

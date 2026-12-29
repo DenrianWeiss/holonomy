@@ -13,12 +13,13 @@ static int install_compare_bytes(zx_handle_t source, zx_handle_t pin, size_t siz
         return 0;
     // Small extracted modules vastly outnumber multi-MiB bundles.
     size_t capacity = size < BLOCK ? size : BLOCK;
-    unsigned char *input = malloc(capacity), *copy = malloc(capacity);
-    if (!input || !copy) {
-        free(input);
-        free(copy);
+    // One private allocation per pin. Round the second half up for
+    // aligned VMO copies even when the last page is incomplete.
+    size_t stride = (capacity + 15) & ~(size_t)15;
+    unsigned char *input = malloc(stride + capacity);
+    if (!input)
         return -ENOMEM;
-    }
+    unsigned char *copy = input + stride;
     int rc = 0;
     for (size_t off = 0; off < size;) {
         size_t len = size - off < BLOCK ? size - off : BLOCK;
@@ -33,6 +34,5 @@ static int install_compare_bytes(zx_handle_t source, zx_handle_t pin, size_t siz
         off += len;
     }
     free(input);
-    free(copy);
     return rc;
 }

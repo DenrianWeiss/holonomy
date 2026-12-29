@@ -11,3 +11,10 @@ def network_args(mode, integrated, smoke):
     restriction = ',restrict=on,ipv6=off' if mode == 'isolated' else ''
     return ['-nic', 'none', '-netdev', 'user,id=flnet' + restriction,
             '-device', 'virtio-net-device,netdev=flnet,mac=52:54:00:46:4c:01']
+
+
+def omit_wlan(env):
+    """Keep the old offline setting isolated. Wired-only desktops opt in."""
+    mode = env.get('FL_VNET')
+    return ((mode == 'isolated' and env.get('FL_OOBE_OFFLINE') == '1') or
+            (mode in ('nat', 'isolated') and env.get('FL_OOBE_ETHERNET_ONLY') == '1'))

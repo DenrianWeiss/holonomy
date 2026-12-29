@@ -207,6 +207,8 @@ static int virtual_mount_path(const char *path) {
            !strcmp(path, "/storage");
 }
 
+static const struct file *hap_mount_directory(const char *path);
+
 // Require the actual directory in the active guest index, including when
 // restoring a snapshot. Synthetic devices and redirects are not bind roots.
 static const struct file *mount_source(const char *path, int allow_import) {
@@ -214,6 +216,11 @@ static const struct file *mount_source(const char *path, int allow_import) {
         const struct file *f = workspace(path, 0);
         if (!f && allow_import)
             f = import_dir(path);
+        // ROM-backed module directories also survive namespace restore.
+        if (!f && !strncmp(path, "/data/app/el1/bundle/public/com.huawei.hmos.arkwebcore",
+                           sizeof "/data/app/el1/bundle/public/com.huawei.hmos.arkwebcore" - 1) &&
+            !installer_label_subject())
+            f = hap_mount_directory(path);
         return f && (f->mode >> 12) == 4 ? f : NULL;
     }
     if (!image_mount_path(path) && !virtual_mount_path(path))

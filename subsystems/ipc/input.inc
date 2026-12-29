@@ -80,6 +80,7 @@ static void vi_button(unsigned readback, unsigned index, struct vi_code event, u
 static int vi_dispatch(void *arg) {
     zx_handle_t sock = (uintptr_t)arg;
     struct vi_packet p;
+    int32_t selected[VI_MAX] = {0};
     while (!zx_object_wait_one(sock, ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
                                ZX_TIME_INFINITE, NULL)) {
         size_t bytes;
@@ -90,18 +91,22 @@ static int vi_dispatch(void *arg) {
         if (fl_realtime_sample(&real, &mono))
             break;
         mtx_lock(&vi_gate);
-        if (p.event.type == 1 && p.event.value == 1)
+        int count = vi_update(&vi_devices.device[p.index], &selected[p.index], p.event);
+        if (count && p.event.type == 1 && p.event.value == 1)
             hk_wake_idle();
         unsigned receivers = 0;
-        if (vi_update(&vi_devices.device[p.index], p.event))
+        if (count)
             for (struct vi_connection *c = vi_clients; c; c = c->next) {
                 if (c->revoked || c->index != p.index || (c->hdf && (!c->listening || vi_hdf_power[p.index] == 1)) ||
                     (vi_held[p.index] && c->id != vi_held[p.index]))
                     continue;
                 ++receivers;
-                vi_push(&c->stream, p.event,
-                        vi_ingress_time(p.ingress_ns, mono, c->stream.clock ? mono : real));
-                vi_signal(c);
+                int64_t ns = vi_ingress_time(p.ingress_ns, mono, c->stream.clock ? mono : real);
+                if (count == 2)
+                    vi_push(&c->stream, (struct vi_code){3, 0x2f, selected[p.index]}, ns);
+                vi_push(&c->stream, p.event, ns);
+                if (!p.event.type && !p.event.code)
+                    vi_signal(c);
             }
         vi_button(0, p.index, p.event, receivers, p.ingress_ns);
         if (!p.event.type && !p.event.code)

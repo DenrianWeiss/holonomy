@@ -21,12 +21,29 @@ struct tree {
 #define FL_BOARD_DIR "/sys_prod/etc/param"
 // OH init reads *.para in readdir order with LOAD_PARAM_ONLY_ADD; the board
 // entry is emitted first by readdir, ahead of ROM hw_defaults.para.
+#define FL_VIRT_COMMON "const.nearlink.enable=false\n" \
+                       "persist.sys.graphic.GpuApitype=0\n"
+// v1 selects the OS emulator service profile. v2 publishes the machine
+// identity consistently through productModel, softwareModel and hardwareModel.
 static const unsigned char virt_board_data[] =
-    "const.nearlink.enable=false\n"
-    "persist.sys.graphic.GpuApitype=0\n";
+    "const.product.model=emulator\n"
+    "const.product.model_alias=QEMU-virt-aarch64\n"
+    "const.product.hardwareversion=QEMU-virt-aarch64\n"
+    FL_VIRT_COMMON;
+static const unsigned char virt_model_data[] =
+    "const.product.model=QEMU-virt-aarch64\n"
+    "const.product.model_alias=QEMU-virt-aarch64\n"
+    "const.software.model=QEMU-virt-aarch64\n"
+    "const.product.hardwareversion=QEMU-virt-aarch64\n"
+    FL_VIRT_COMMON;
+#undef FL_VIRT_COMMON
 static const struct file virt_board = {
     FL_BOARD_DIR "/00_qemu_virt.para", virt_board_data,
     sizeof(virt_board_data) - 1, 0100444
+};
+static const struct file virt_model = {
+    FL_BOARD_DIR "/00_qemu_virt.para", virt_model_data,
+    sizeof(virt_model_data) - 1, 0100444
 };
 static int extent_map(struct tree *, size_t);
 // lib/bsearch.o from the same Kbuild object set as the LibLinux DSO.
@@ -84,13 +101,15 @@ static struct file *find(struct tree *t, const char *path) {
     }
     return node;
 }
-static int attach_virt_board(struct tree *t) {
+static int attach_virt_board(struct tree *t, char version) {
+    if (version != '1' && version != '2')
+        return -1;
     const struct file *parent = find(t, FL_BOARD_DIR);
     if (!parent)
         return 0;
     if ((parent->mode >> 12) != 4 || find(t, virt_board.path))
         return -1;
-    t->board = &virt_board;
+    t->board = version == '2' ? &virt_model : &virt_board;
     return 0;
 }
 static const struct file *resolve(struct tree *tree, const char *name, int follow) {

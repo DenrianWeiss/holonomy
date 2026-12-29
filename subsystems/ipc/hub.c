@@ -560,6 +560,7 @@ int hub_futex_shared_wake_op(zx_handle_t first, uint64_t first_koid, uint64_t fi
 struct inet_hub_open {
     struct request req;
     int family, type, protocol;
+    unsigned netns;
     uint64_t eff_caps;
 };
 struct inet_hub_reply {
@@ -569,13 +570,13 @@ struct inet_hub_reply {
 void hub_set_inet_control(zx_handle_t h) {
     hub_inet_ctrl = h;
 }
-int hub_inet_open(int family, int type, int protocol, zx_handle_t ch_srv, zx_handle_t *ev_out) {
+int hub_inet_open(int family, int type, int protocol, unsigned netns, zx_handle_t ch_srv, zx_handle_t *ev_out) {
     // Legacy ifindex caller retains the endpoint when there is no hub.
     if (!registry)
         return -ENODEV;
-    return hub_inet_open_with_caps(family, type, protocol, 0, ch_srv, ev_out);
+    return hub_inet_open_with_caps(family, type, protocol, 0, netns, ch_srv, ev_out);
 }
-int hub_inet_open_with_caps(int family, int type, int protocol, uint64_t caps,
+int hub_inet_open_with_caps(int family, int type, int protocol, uint64_t caps, unsigned netns,
                             zx_handle_t ch_srv, zx_handle_t *ev_out) {
     if (!ch_srv)
         return -EINVAL;
@@ -590,7 +591,7 @@ int hub_inet_open_with_caps(int family, int type, int protocol, uint64_t caps,
     }
     struct inet_hub_open msg = {
         .req = {.bind = INET_HUB_OPEN},
-        .family = family, .type = type, .protocol = protocol, .eff_caps = caps,
+        .family = family, .type = type, .protocol = protocol, .eff_caps = caps, .netns = netns,
     };
     struct inet_hub_reply rep = {0};
     zx_handle_t ev = 0;
@@ -1331,6 +1332,7 @@ static int serve(void *arg) {
                     .family = message.inet_open.family,
                     .type = message.inet_open.type,
                     .protocol = message.inet_open.protocol,
+                    .netns = message.inet_open.netns,
                     .eff_caps = message.inet_open.eff_caps,
                 };
                 struct inet_ctrl_reply crep = {0};
@@ -1690,6 +1692,7 @@ static int serve(void *arg) {
         if (!memchr(req.path, 0, sizeof slots[0].name))
             break;
         zx_handle_t result = 0, control = 0;
+#ifdef FL_CORE_IMAGES
         if (!strcmp(req.path, FL_VTEST_PATH) && req.bind == 0) {
             unsigned session = 0;
             if (req.peer.ids[1] == 1003 &&
@@ -1716,6 +1719,7 @@ static int serve(void *arg) {
             zx_channel_write(server, 0, &req.txid, sizeof req.txid, result ? &result : NULL, !!result);
             continue;
         }
+#endif
         int tee = !strcmp(req.path, HUB_TEE_SOCKET);
         int dgram_lookup = req.bind == HUB_DATAGRAM_LOOKUP;
         int status_reply = dgram_lookup || req.bind == HUB_PARAMETER_LOOKUP;

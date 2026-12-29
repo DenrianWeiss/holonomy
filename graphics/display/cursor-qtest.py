@@ -83,7 +83,7 @@ def test(qemu, temp, s, width, height):
 objects = subprocess.check_output(['qemu-system-aarch64', '-object', 'help'], text=True)
 monitor = (['-object', 'monitor-qmp,id=cursor-monitor,chardev=qmp'] if 'monitor-qmp' in objects
            else ['-mon', 'chardev=qmp,mode=control'])
-for width, height in ((1024, 600), (2560, 1440)):
+for width, height in ((1024, 600), (1920, 1080), (2560, 1440)):
     with tempfile.TemporaryDirectory() as folder:
         client, server = socket.socketpair()
         directory = Path(folder)

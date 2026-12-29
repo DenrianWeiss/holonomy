@@ -89,7 +89,7 @@ class QMP:
             self.record(msg)
         return msg
 
-    def send(self, name, *, monitor=True, **args):
+    def send(self, name, /, *, monitor=True, **args):
         self.sequence += 1
         self.vm.stdin.write((json.dumps(dict(execute=name, arguments=args, id=self.sequence)) + '\n').encode())
         deadline = time.monotonic() + (10 if monitor else 1)
@@ -122,6 +122,12 @@ def vm_environment(command, out):
 
 def check(command, out, name, at=18, pass_fds=(), firstboot=False, integrated=False, size_px=(1024, 600)):
     commercial = name == 'fl-init'
+    unplugged = os.getenv('FL_VNET_LINK_DOWN') == '1'
+    if unplugged:
+        if not (commercial and firstboot and integrated and os.getenv('FL_VNET') == 'nat'
+                and 'unix:interactive.sock,server=on,wait=off' in command):
+            raise ValueError('FL_VNET_LINK_DOWN requires interactive NAT firstboot')
+        command = [*command, '-S']  # Set carrier before the first guest instruction.
     target = out / ('console.ppm' if commercial else 'scanout.ppm')
     marker = f'FL_CHECK t={at} pid=1 '.encode() if commercial else b'FL_STUB_OK scanout'
     # Launcher clock is independent of service sampling. A capture alone
@@ -183,6 +189,10 @@ def check(command, out, name, at=18, pass_fds=(), firstboot=False, integrated=Fa
             if 'QMP' not in qmp.receive(time.monotonic() + 10):
                 watch.fail('Invalid QMP greeting')
             qmp.send('qmp_capabilities')
+            if unplugged:
+                qmp.send('set_link', name='flnet', up=False)
+                qmp.send('cont')
+                print('QEMU NAT cable disconnected until manual link-up', flush=True)
             deadline = time.monotonic() + max(120, at * 4)
             while True:
                 poll()

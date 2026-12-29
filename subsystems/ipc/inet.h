@@ -204,7 +204,7 @@ struct inet_ctrl_open {
     int32_t family;
     int32_t type;
     int32_t protocol;
-    int32_t open_flags;
+    uint32_t netns;
     uint64_t eff_caps;
 };
 

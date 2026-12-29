@@ -55,6 +55,13 @@ static long guest_task_status_tid(unsigned tid, void *out, size_t count, size_t 
         cred.bounding, cred.ambient, nnp, mode, depth);
     if (n < 0 || (size_t)n >= sizeof buf)
         return -75;
+    if (pidns_root) {
+        int more = snprintf(buf + n, sizeof buf - n, "NStgid:\t%d\t%d\nNSpid:\t%u\t%d\n",
+                            pid, fl_pidns_inner(pid), tid, fl_pidns_inner((int)tid));
+        if (more < 0 || (size_t)more >= sizeof buf - n)
+            return -75;
+        n += more;
+    }
     if (offset >= (size_t)n)
         return 0;
     if (count > (size_t)n - offset)

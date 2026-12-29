@@ -115,6 +115,34 @@ static int discard_replace_cow(zx_handle_t region, uintptr_t start, uintptr_t st
     return 1;
 }
 
+// Allocators often discard several spans in the same arena. Under the VM
+// gate, move a hit to the head only if it crosses no overlapping mappings.
+// Keep the first-match order even for overlapping records. On a miss the
+// same walk supplies the next retained address, clipped to the VMA.
+static struct movable *discard_lookup(uintptr_t start, uintptr_t *next) {
+    uintptr_t before = 0, after = UINTPTR_MAX;
+    for (struct movable **slot = &private_maps; *slot; slot = &(*slot)->next) {
+        struct movable *m = *slot;
+        if (m->start > start) {
+            if (m->start < after)
+                after = m->start;
+        } else if (m->end <= start) {
+            if (m->end > before)
+                before = m->end;
+        } else {
+            if (slot != &private_maps && before <= m->start && m->end <= after) {
+                *slot = m->next;
+                m->next = private_maps;
+                private_maps = m;
+            }
+            return m;
+        }
+    }
+    if (after < *next)
+        *next = after;
+    return NULL;
+}
+
 // Huawei 6.6 mm/madvise.c madvise_dontneed_free and madvise_walk_vmas.
 // FREE is only a lazy, non-destructive eviction hint. DONTNEED and
 // DONTNEED_LOCKED (4 and 24) discard private anonymous pages. Fresh
@@ -157,14 +185,9 @@ static long discard_pages(uintptr_t start, size_t size, unsigned advice) {
             continue;
         }
         while (start < limit) {
-            struct movable *m = private_maps;
-            while (m && !(m->start <= start && start < m->end))
-                m = m->next;
+            uintptr_t next = limit;
+            struct movable *m = discard_lookup(start, &next);
             if (!m) {
-                uintptr_t next = limit;
-                for (struct movable *a = private_maps; a; a = a->next)
-                    if (a->start > start && a->start < next)
-                        next = a->start;
                 discard_paths |= DISCARD_HINT;
                 // No retained VMO handle: issue a non-destructive hint.
                 // ZX_VMAR_OP_ZERO would allocate pages on untouched spans.

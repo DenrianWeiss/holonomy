@@ -18,12 +18,13 @@ static int binder_shared_export(int fd, struct binder_fd_metadata *meta, zx_hand
         rights = ZX_RIGHT_TRANSFER | ZX_RIGHT_DUPLICATE | ZX_RIGHT_WAIT | ZX_RIGHT_INSPECT |
                  (end == 1 ? ZX_RIGHT_READ : ZX_RIGHT_WRITE);
     } else if (f == &socket_node && handles[fd].paired &&
-               (handles[fd].kind == 1 || handles[fd].kind == 5)) {
+               (handles[fd].kind == 1 || handles[fd].kind == 2 || handles[fd].kind == 5)) {
         if (!handles[fd].spawn_control || (file_status(fd) & 3) != 2)
             return -EBADF;
         meta->kind = FL_BUFFER_STREAM;
         meta->flags = 2;
         meta->sock_kind = handles[fd].kind;
+        meta->unix_netns = handles[lead].unix_netns;
         data = handles[fd].connected;
         state = handles[lead].event_vmo;
         memcpy(meta->peer_ids, handles[fd].peer.ids, sizeof meta->peer_ids);
@@ -178,7 +179,7 @@ static int binder_shared_import(int fd, const struct binder_fd_metadata *meta, c
         unsigned sock_kind = meta->sock_kind;
         zx_info_handle_basic_t info;
         uint64_t bytes;
-        if (stream && sock_kind != 1 && sock_kind != 5)
+        if (stream && sock_kind != 1 && sock_kind != 2 && sock_kind != 5)
             return -EINVAL;
         if (stream && (!memchr(meta->peer_domain, 0, sizeof meta->peer_domain) ||
                        zx_object_get_info(v[2], ZX_INFO_HANDLE_BASIC, &info, sizeof info, NULL, NULL) ||
@@ -220,6 +221,7 @@ static int binder_shared_import(int fd, const struct binder_fd_metadata *meta, c
             handles[fd].connected = v[0];
             handles[fd].spawn_control = v[2];
             handles[fd].paired = 1;
+            handles[fd].unix_netns = meta->unix_netns;
             handles[fd].passcred = meta->passcred;
             handles[fd].sndbuf = meta->sndbuf;
             handles[fd].rcvbuf = meta->rcvbuf;

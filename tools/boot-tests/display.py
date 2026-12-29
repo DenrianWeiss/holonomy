@@ -10,7 +10,7 @@ def display(log, ota=False):
     composer=services.get('composer_host',-1)
     renderer=services.get('render_service',-1)
     checks={
-        'scanout initialized': bool(re.search(r'FL_DISPLAY scanout (?:1024x600|2560x1440) XRGB8888', log)),
+        'scanout initialized': bool(re.search(r'FL_DISPLAY scanout (?:1024x600|1920x1080|2560x1440) XRGB8888', log)),
         'composer registration policy': f'u:r:composer_host:s0 -> u:object_r:hdf_display_composer_service:s0 class={hdf_class} mask=1 allowed=3' in log,
         'renderer lookup policy': f'u:r:render_service:s0 -> u:object_r:hdf_display_composer_service:s0 class={hdf_class} mask=2 allowed=2' in log,
         'renderer to composer IPC': bool(re.search(

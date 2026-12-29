@@ -20,11 +20,12 @@ enum {
     FL_CLONE_CHILD_CLEARTID = 0x00200000,
     FL_CLONE_DETACHED = 0x00400000,
     FL_CLONE_UNTRACED = 0x00800000,
-    FL_CLONE_CHILD_SETTID = 0x01000000
+    FL_CLONE_CHILD_SETTID = 0x01000000,
+    FL_CLONE_NEWPID = 0x20000000,
+    FL_CLONE_NEWNET = 0x40000000
 };
 
-// CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET are not created by
-// thread/process clone here (mount namespaces use unshare/setns separately).
+// Threads cannot create a namespace. Process clones support PID and network.
 #define FL_CLONE_NS_MASK 0x7e020000u
 
 static inline int fl_clone_thread_flags_valid(uint64_t raw, uintptr_t stack) {
@@ -48,7 +49,8 @@ static inline int fl_clone_process_flags_valid(uint64_t raw) {
     uint32_t flags = (uint32_t)raw;
     if ((flags & 0xffu) != 17)
         return 0;
-    if (flags & (FL_CLONE_THREAD | FL_CLONE_PARENT | FL_CLONE_PIDFD | FL_CLONE_SIGHAND | FL_CLONE_NS_MASK))
+    if (flags & (FL_CLONE_THREAD | FL_CLONE_PARENT | FL_CLONE_PIDFD | FL_CLONE_SIGHAND |
+                 (FL_CLONE_NS_MASK & ~(FL_CLONE_NEWPID | FL_CLONE_NEWNET))))
         return 0;
     return 1;
 }

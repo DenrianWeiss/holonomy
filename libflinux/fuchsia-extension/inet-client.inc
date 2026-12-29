@@ -1,7 +1,16 @@
 #include "unix-message.h"
-// IP, packet and netlink sockets use the supervisor's liblinux namespace.
+// IP, packet and netlink sockets retain their creation namespace at the supervisor.
 // Keep guest addresses on this side of the channel.
-static unsigned char inet_fd_fam[MAXFD];
+static int64_t inet_timeout_load(unsigned lead, unsigned which) {
+    struct event_state *state = handles[lead].event_state;
+    return state ? atomic_load(&state->inet_timeout[which]) : handles[lead].timeout[which];
+}
+static void inet_timeout_store(unsigned lead, unsigned which, int64_t ns) {
+    handles[lead].timeout[which] = ns;
+    struct event_state *state = handles[lead].event_state;
+    if (state)
+        atomic_store(&state->inet_timeout[which], ns);
+}
 static void setsockopt_fail_log(int fd, const uint64_t *x, long rc) {
     static struct { uint64_t key; unsigned n; } samples[32];
     static unsigned slots;
@@ -51,6 +60,13 @@ static int inet_install(zx_handle_t ch, zx_handle_t ev, unsigned type) {
         zx_handle_close(ev);
         return -24;
     }
+    const char *domain = guest_domain();
+    if (!domain || !*domain || strlen(domain) >= sizeof handles[fd].buffer_owner) {
+        zx_handle_close(ch);
+        zx_handle_close(ev);
+        return -EACCES;
+    }
+    strcpy(handles[fd].buffer_owner, domain);
     fd_set_file(fd, &inet_socket_node);
     handles[fd].inet_ch = ch;
     handles[fd].event = ev;
@@ -70,8 +86,9 @@ static int inet_open_guest(uint64_t *x) {
     if (rc) return rc;
     zx_handle_t ch, server, ev = 0;
     if (zx_channel_create(0, &ch, &server)) return -12;
+    unsigned netns = fl_netns_id();
     unlock_guest();
-    rc = hub_inet_open_with_caps(x[0], kind, x[2], caps, server, &ev);
+    rc = hub_inet_open_with_caps(x[0], kind, x[2], caps, netns, server, &ev);
     if (!rc) {
         struct inet_open_hs hs;
         uint32_t n = 0;
@@ -269,7 +286,7 @@ static long inet_transfer(int fd, long nr, uint64_t *x, uint64_t limit, zx_handl
         req.aux = pid;
     }
     req.use_vmo = len > INET_INLINE_MAX;
-    req.timeout_ns = control_ch ? INET_RPC_QUICK_TIMEOUT_NS : handles[description(fd)].timeout[req.op == INET_OP_SEND || req.op == INET_OP_CONNECT];
+    req.timeout_ns = control_ch ? INET_RPC_QUICK_TIMEOUT_NS : inet_timeout_load(description(fd), req.op == INET_OP_SEND || req.op == INET_OP_CONNECT);
     if (limit && (!req.timeout_ns || limit < req.timeout_ns)) req.timeout_ns = limit;
     size_t control = req.op == INET_OP_SEND ? req.ctrl_len : 0;
     size_t qlen = sizeof req + inet_req_inline_bytes(&req);
@@ -342,7 +359,7 @@ static long inet_transfer(int fd, long nr, uint64_t *x, uint64_t limit, zx_handl
     if (timeout_index >= 0 && handles[fd].inet_ch == ch) {
         int64_t ns = tv[0] < 0 ? 1 : tv[0] > INT64_MAX / 1000000000 - 1 ?
                      INT64_MAX : tv[0] * 1000000000 + tv[1] * 1000;
-        handles[description(fd)].timeout[timeout_index] = ns;
+        inet_timeout_store(description(fd), timeout_index, ns);
     }
     if (output && rep->data_len) {
         long copied = scatter_io(vec, count, mapping ? (void *)mapping : (void *)(rep + 1), rep->data_len);
@@ -397,7 +414,7 @@ static long inet_guest_call(int fd, long nr, uint64_t *x) {
                                   "FL_INET_SEND_EAGAIN pid=%u fd=%d fam=%u kind=%u open=%x flags=%x to=%llu n=%u\n",
                                   pid, fd, inet_fd_fam[fd], handles[fd].kind, file_status(fd),
                                   (unsigned)(nr == FL_sendto ? x[3] : 0),
-                                  (unsigned long long)handles[description(fd)].timeout[1], n);
+                                  (unsigned long long)inet_timeout_load(description(fd), 1), n);
                 zx_debug_write(line, ln > 0 && (size_t)ln < sizeof line ? (size_t)ln : sizeof line - 1);
             }
         }

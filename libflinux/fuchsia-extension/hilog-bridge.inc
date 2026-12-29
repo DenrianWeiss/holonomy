@@ -182,6 +182,7 @@ static int push_error_code(const char *p, size_t n, int *code) {
 
 static void push_observe(const char *p, size_t size, unsigned pid) {
     static const struct { const char *marker, *stage; int numeric; } stages[] = {
+        {"Emulator directly query trs with ucs", "emulator_trs", 0},
         {"Open dev random file fail", "random_open", 0},
         {"ReadDevRandom fail:", "random_read", 1},
         {"HksInitParamSet fail:", "hks_params_init", 1},
@@ -672,6 +673,8 @@ static void player_log_hint(const uint8_t *data, size_t size, unsigned pid,
         "get video data by name failed", "GetMediaFileInfo failed", "Open hap file failed",
         "GetRawFD", "SetSource failed", "SetSource", "PrepareAsync", "PrepareSurface",
         "Not a valid source", "RawFile", "rawfile", "onStart", "onError", "Video", "Player", "Surface", "Decoder",
+        "isNeedScrolEnd: ", "initEnhanceServiceList error.", "aboutToAppear size:",
+        "set component loader ", "refreshUI with refreshId: ", "init enhance_service_list size: ",
         "Codec", "permission denied", "timeout", "failed", "error"
     };
     char summary[192] = {0};
@@ -735,8 +738,47 @@ enum { HILOG_TAIL_N = 64 };
 static struct { unsigned pid, tid, level, domain; char text[200]; } hilog_tail[HILOG_TAIL_N];
 static unsigned hilog_tail_pos;
 
+// nwebspawn children can fail before the structured ArkWeb logger starts.
+// Only emit fixed tokens, never the message, its arguments or guest paths.
+static void web_gpu_hint(const uint8_t *pkt, size_t size, unsigned pid) {
+    int client = 0;
+#ifdef FL_WEB_POLL_TRACE
+    client = pid && atomic_load_explicit(&web_client_pid, memory_order_relaxed) == pid;
+#endif
+    if ((!client && (!exe_path || strcmp(exe_path, "/system/bin/nwebspawn"))) || size > 16384)
+        return;
+    static const char *const kinds[] = {
+        "eglInitialize", "eglGetDisplay", "eglCreateContext", "eglChooseConfig",
+        "EGL_NOT_INITIALIZED", "EGL_BAD_ATTRIBUTE", "EGL_BAD_ALLOC",
+        "EGL_BAD_MATCH", "EGL_BAD_CONFIG", "EGL_BAD_CONTEXT", "EGL_BAD_PARAMETER", "EGL_BAD_", "GLDisplay", "GLContext",
+        "InitializeGL", "Vulkan", "Failed to load", "failed to load", "GpuInit",
+        "gpu_init.cc", "gpu_main.cc", "gpu_child_thread", "GPU process",
+        "gpu_service_impl", "GpuChannel", "SharedContext", "Mojo", "mojo/",
+        "Channel error", "Lost connection", "libEGL", "libGLES", "libgbm",
+        "VSync", "Vsync", "vsync", "BeginFrame", "Compositor", "FrameSink",
+        "Surface", "SwapBuffers", "ContextLost", "SharedImage", "Raster",
+        "gpu_channel", "context_provider", "output_surface", "eglMakeCurrent",
+        "Failed to create", "failed to create", "GL_INVALID", "GpuMemoryBuffer"
+    };
+    static _Atomic unsigned counts[sizeof kinds / sizeof *kinds];
+    for (unsigned i = 0; i < sizeof kinds / sizeof *kinds; ++i) {
+        if (atomic_load_explicit(&counts[i], memory_order_relaxed) >= 4 ||
+            !hilog_bytes_have(pkt, size, kinds[i]))
+            continue;
+        unsigned n = atomic_fetch_add_explicit(&counts[i], 1, memory_order_relaxed);
+        if (n >= 4)
+            continue;
+        char line[112];
+        int len = snprintf(line, sizeof line, "FL_WEB_GPU_HINT pid=%u kind=[%s] n=%u\n",
+                           pid, kinds[i], n + 1);
+        if (len > 0 && (size_t)len < sizeof line)
+            zx_debug_write(line, (size_t)len);
+    }
+}
+
 static void hilog_tail_note(const uint8_t *pkt, size_t size, unsigned pid,
                             int level_known, unsigned level, unsigned domain) {
+    web_gpu_hint(pkt, size, pid);
     if (!size || size > 65536 || (level_known && level < 5))
         return;
     if (hilog_bytes_have(pkt, size, "SettingUtil") ||
@@ -1099,9 +1141,54 @@ static void search_check_observe(const struct datagram *packet, size_t size,
     }
 }
 
+// Report only fixed loader diagnostics. A browser message may also
+// carry URLs, file names and other application data.
+static void arkweb_observe(const struct datagram *packet, size_t size,
+                           const struct hilog_event *e) {
+    if ((e->domain != 0x0d004500u && e->domain != 0x0d004501u &&
+         e->domain != 0x4500u && e->domain != 0x4501u) || e->level < 5)
+        return;
+    static const char *const tags[] = {"libarkweb_engine", "libarkweb_render",
+        "libnweb_ohos_adapter", "entry.hap", "dlopen", "dlsym", "namespace",
+        "ArkWebCore", "WebDownloader", "arkwebcore", "NWeb", "other"};
+    static unsigned counts[sizeof tags / sizeof *tags];
+    unsigned i = 0;
+    while (i + 1 < sizeof tags / sizeof *tags &&
+           !hilog_bytes_have((const uint8_t *)packet->data, size, tags[i]))
+        ++i;
+    if (counts[i] >= 4)
+        return;
+    ++counts[i];
+    char line[128];
+    int n = snprintf(line, sizeof line, "FL_ARKWEB_LOG pid=%u lvl=%u domain=%x kind=%s n=%u\n",
+                     packet->pid, (unsigned)e->level, e->domain, tags[i], counts[i]);
+    if (n > 0 && (size_t)n < sizeof line) {
+        zx_handle_t sink = fl_hilog_sink ? fl_hilog_sink() : ZX_HANDLE_INVALID;
+        if (!sink || zx_debuglog_write(sink, 0, line, (size_t)n))
+            zx_debug_write(line, (size_t)n);
+    }
+}
+
 static int hilog_select(const struct datagram *packet, size_t size, struct hilog_event *event) {
     struct hilog_config cfg = hilog_sender_config();
     const char *context = guest_domain();
+    if (!strcmp(context, "u:r:foundation:s0") || !strcmp(context, "u:r:nwebspawn:s0")) {
+        static const char *const tokens[] = {
+            "StartRenderProcess", "startRenderProcess", "spawn new render", "renderRecord",
+            "nwebSpawnClient", "RenderProcess", "NWebSpawn", "nwebspawn", "ipcFd",
+            "GenerateUid", "renderUid", "render process", "CloneNwebSpawn",
+            "Invalid processType", "renderParam", "renderPid"
+        };
+        static unsigned counts[sizeof tokens / sizeof *tokens];
+        for (unsigned i = 0; i < sizeof tokens / sizeof *tokens; ++i) {
+            if (counts[i] >= 8 || !hilog_bytes_have((const uint8_t *)packet->data, size, tokens[i]))
+                continue;
+            char line[120];
+            snprintf(line, sizeof line, "FL_WEB_STAGE pid=%u kind=%s n=%u\n", packet->pid, tokens[i], ++counts[i]);
+            zx_debug_write(line, strlen(line));
+            break;
+        }
+    }
     struct hilog_event hdm_pre;
     int relaxed_pre = hilog_parse_relaxed((const uint8_t *)packet->data, size, &hdm_pre);
     hilog_tail_note((const uint8_t *)packet->data, size, packet->pid,
@@ -1133,6 +1220,7 @@ static int hilog_select(const struct datagram *packet, size_t size, struct hilog
             hilog_bytes_have((const uint8_t *)packet->data, size, "process will exit"))
             hilog_diag_line("FL_XCOLLIE_RAW", packet, size, 0, &xraw, 64);
         if (!push && fl_spawn_app_image() && hilog_frame(&cfg, (const uint8_t *)packet->data, size, event)) {
+            arkweb_observe(packet, size, event);
             search_check_observe(packet, size, event);
             app_error_observe(&cfg, packet, size, event);
         }
@@ -1141,6 +1229,8 @@ static int hilog_select(const struct datagram *packet, size_t size, struct hilog
     event->pid = packet->pid;
     event->tid = fl_signal_reader();
     search_check_observe(packet, size, event);
+    if (!push)
+        arkweb_observe(packet, size, event);
     // Keep newly monitored core services on the metadata-only path.
     if (push || !strcmp(context, "u:r:hiview:s0") ||
         !strcmp(context, "u:r:resource_schedule_service:s0") ||

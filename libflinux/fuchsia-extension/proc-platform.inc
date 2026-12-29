@@ -1,10 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "arm64-hwcap.h"
+// GetKernelVersionInner reads uname.release. Keep the numeric Linux ABI
+// prefix for version checks, then identify the kernel behind that ABI.
+// Save the original liblinux build for /proc/version so the vDSO version
+// isn't printed twice. The vDSO guarantees a NUL-terminated string.
+static char linux_build[sizeof uts.version];
+static void set_zircon_version(const char *version) {
+    memcpy(linux_build, uts.version, sizeof linux_build);
+    if (!version || !*version)
+        return;
+    memset(uts.version, 0, sizeof uts.version);
+    snprintf(uts.version, sizeof uts.version, "Zircon %s", version);
+    size_t prefix = strlen(uts.release);
+    if (prefix + sizeof "-Zircon-" + strlen(version) > sizeof uts.release)
+        prefix = strcspn(uts.release, "-+");
+    if (prefix + sizeof "-Zircon-" >= sizeof uts.release)
+        return;
+    memset(uts.release + prefix, 0, sizeof uts.release - prefix);
+    snprintf(uts.release + prefix, sizeof uts.release - prefix, "-Zircon-%s", version);
+    for (char *p = uts.release + prefix; *p; ++p)
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            *p = '-';
+}
+
 // Huawei's liblinux build omits several proc_create initcalls. Use the same
 // public UTS fields as uname, and the virtual CPU set visible to sched_getcpu.
 static int proc_platform(unsigned id, char *dst, size_t len) {
     switch (id) {
-    case FL_P_VERSION: return snprintf(dst, len, "%s version %s %s\n", uts.sysname, uts.release, uts.version);
+    case FL_P_VERSION: return snprintf(dst, len, "%s version %s %s\n", uts.sysname, uts.release, linux_build);
     case FL_P_OSTYPE: return snprintf(dst, len, "%s\n", uts.sysname);
     case FL_P_OSRELEASE: return snprintf(dst, len, "%s\n", uts.release);
     case FL_P_KVERSION: return snprintf(dst, len, "%s\n", uts.version);

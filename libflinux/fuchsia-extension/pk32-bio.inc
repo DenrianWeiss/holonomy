@@ -6,7 +6,9 @@
 // errno (-EIO from VMO access, -EFAULT from guest memory access) identical to
 // the original page loop. Callers manage gate ownership and duplicated VMO
 // handle lifetime around these pure transfer loops.
-enum { PK32_BIO_MIN = 8192, PK32_BIO_CHUNK = 256 * 1024 };
+// SQLite database and WAL pages frequently straddle two guest pages.
+// Direct transfers avoid both the bounce copy and a second VMO syscall.
+enum { PK32_BIO_MIN = 4096, PK32_BIO_GROW_MIN = 8192, PK32_BIO_CHUNK = 256 * 1024 };
 
 static size_t pk32_bio_page_chunk(uintptr_t addr, size_t rem) {
     size_t page = 4096 - (addr & 4095);

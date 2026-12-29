@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include "device.h"
+#include "policy.h"
 #include "storage-path.h"
 #include "fl_abi.h"
 #include "hub.h"
@@ -40,6 +41,14 @@ static void reserve_low(void) {
     // below 4 GiB must not prevent Ark from using the rest of that range.
     const unsigned flags = ZX_VM_SPECIFIC | ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE |
                            ZX_VM_CAN_MAP_EXECUTE | ZX_VM_CAN_MAP_SPECIFIC;
+    // V8 reserves the low 32-bit range in one PROT_NONE mapping. Prefer
+    // the whole range above mmap_min_addr, retaining the compact fallback.
+    uintptr_t floor = root.base > 65536 ? root.base : 65536;
+    if (floor < (1UL << 32) && !zx_vmar_allocate(zx_vmar_root_self(), flags,
+            floor - root.base, (1UL << 32) - floor, &low, &low_start)) {
+        low_end = 1UL << 32;
+        return;
+    }
     for (size_t span = 2UL << 30; span >= 512UL << 20; span /= 2) {
         for (uintptr_t at = 64UL << 20; at + span <= 1UL << 32; at += 64UL << 20) {
             if (at < root.base)
@@ -186,6 +195,75 @@ static struct vma_label *retain_shared_vmo(zx_handle_t vmo) {
 // Pack small mappings together so ASLR does not fragment Ark's large heap
 // reservations. The enclosing VMAR remains randomized. Never replace a live
 // mapping for an advisory address, including after restoring a fork snapshot.
+// Ordinary private anonymous code in an isolated web renderer is distinct
+// from HM_MAP_JIT. Let SELinux authorize the allocation, then retain W^X
+// even when the Linux caller requests simultaneous write and execute.
+static int renderer_code_allowed(void) {
+#ifdef FL_CORE_IMAGES
+    const char *domain = guest_domain();
+    if (strcmp(exe_path, "/system/bin/nwebspawn"))
+        return 0;
+    int allowed = !strcmp(domain, "u:r:isolated_render:s0") && security_execmem(domain);
+    static unsigned noted;
+    if (!(noted & (1u << allowed))) {
+        noted |= 1u << allowed;
+        char line[128];
+        snprintf(line, sizeof line, "FL_CODE policy=%.80s allowed=%d\n", domain, allowed);
+        zx_debug_write(line, strlen(line));
+    }
+    return allowed;
+#else
+    return 0;
+#endif
+}
+static int code_range(uintptr_t addr, size_t size) {
+    uintptr_t end = addr + size;
+    for (size_t i = vma_find(addr); addr < end; ++i) {
+        if (i >= vma_count || addr < vmas[i].start || !(vmas[i].flags & VMA_CODE))
+            return 0;
+        addr = vmas[i].end;
+    }
+    return 1;
+}
+static void code_protection(uintptr_t addr, size_t size, int switching) {
+    uintptr_t end = addr + size;
+    for (size_t i = vma_find(addr); i < vma_count && vmas[i].start < end; ++i) {
+        if (!(vmas[i].flags & VMA_CODE) || !!(vmas[i].flags & VMA_SWITCH) == switching)
+            continue;
+        if (vmas[i].start < addr)
+            i = vma_split(addr);
+        if (vmas[i].end > end)
+            vma_split(end);
+        vmas[i].flags ^= VMA_SWITCH;
+    }
+}
+// Under the VM gate, retry only instruction fetches and write faults in
+// an authorized code range. No writable alias and no simultaneous WX PTE.
+int guest_code_fault(uintptr_t addr, unsigned esr) {
+    unsigned ec = esr >> 26;
+    if ((ec != 0x20 && !(ec == 0x24 && (esr & 64))) || (esr & 63) > 15)
+        return 0;
+    uintptr_t page = addr & ~4095UL;
+    size_t i = vma_find(page);
+    if (i == vma_count || page < vmas[i].start || !(vmas[i].flags & VMA_SWITCH) ||
+        strcmp(guest_domain(), "u:r:isolated_render:s0"))
+        return 0;
+    zx_handle_t region = inside(page, 4096) ? arena : low;
+    if (ec == 0x20) {
+        if (zx_vmar_protect(region, ZX_VM_PERM_READ, page, 4096) ||
+            zx_cache_flush((void *)page, 4096, ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INSN))
+            return 0;
+    }
+    unsigned access = ec == 0x20 ? ZX_VM_PERM_EXECUTE : ZX_VM_PERM_WRITE;
+    if (zx_vmar_protect(region, ZX_VM_PERM_READ | access, page, 4096))
+        return 0;
+    static unsigned transitions[2];
+    if (!transitions[ec == 0x20]++) {
+        const char *marker = ec == 0x20 ? "FL_CODE RX\n" : "FL_CODE RW\n";
+        zx_debug_write(marker, strlen(marker));
+    }
+    return 1;
+}
 static size_t cursor;
 static int map_guest(unsigned flags, size_t off, zx_handle_t v, size_t voff, size_t size,
                      uintptr_t *addr) {
@@ -575,9 +653,19 @@ static long vm_impl(long nr, uint64_t *x, unsigned *private_copy, struct vma_lab
     zx_handle_t region = low && low_range(addr, size) ? low : inside(addr, size) ? arena : 0;
     if (nr == FL_munmap)
         return region && !zx_vmar_unmap(region, addr, size) ? 0 : -22;
-    if (nr == FL_mprotect)
-        return region && (prot & 6) != 6 && (!(prot & 4) || !vma_rom_nx(addr, size)) &&
-               !zx_vmar_protect(region, prot, addr, size) ? 0 : -13;
+    if (nr == FL_mprotect) {
+        if (!region || ((prot & 4) && vma_rom_nx(addr, size)))
+            return -13;
+        int switching = (prot & 6) == 6;
+        if (switching && (prot != 7 || !code_range(addr, size) || !renderer_code_allowed()))
+            return -13;
+        if (vma_reserve(vma_count + 2))
+            return -12;
+        if (zx_vmar_protect(region, switching ? 3u : prot, addr, size))
+            return -13;
+        code_protection(addr, size, switching);
+        return 0;
+    }
     if (nr != FL_mmap)
         return -38;
     int jitfort = jitfort_anonymous(x[3]);
@@ -834,7 +922,8 @@ static long vm_impl(long nr, uint64_t *x, unsigned *private_copy, struct vma_lab
     // Omit that upgrade for JITFORT. The initial VMO lacks EXECUTE, so
     // Zircon also rejects later RX mprotect, including on a moved mapping.
     // Ordinary private COW snapshots preserve that restriction at fork.
-    int ark = !jitfort && (x[3] & 2) && !strcmp(exe_path, "/system/bin/appspawn");
+    int ark = !jitfort && (x[3] & 2) && (!strcmp(exe_path, "/system/bin/appspawn") ||
+              (!file && (x[3] & 3) == 2 && renderer_code_allowed()));
     // Read-only ROM data never needs VMEX, even in appspawn descendants.
     // Preserve this ceiling for the anonymous EOF tail and fork copies too.
     int rom_data = rom_readonly_data(file, prot);
@@ -1133,6 +1222,8 @@ long vm_call(long nr, uint64_t *x) {
         return rc; // The dedicated child VMAR already recorded this range.
     if (nr == FL_mmap && rc >= 0) {
         unsigned flags = (x[3] & 1) ? VMA_SHARED : 0;
+        if ((x[3] & 0x23) == 0x22 && !jitfort_anonymous(x[3]) && renderer_code_allowed())
+            flags |= VMA_CODE;
         if (!(x[3] & 32))
             flags |= VMA_FILE;
         if ((flags & VMA_FILE) && rom_readonly_data(by_fd(x[4]), x[2] & 7))
@@ -1181,7 +1272,7 @@ long vm_call(long nr, uint64_t *x) {
         }
     }
     if (!rc && (nr == FL_mprotect || nr == FL_munmap))
-        update_private(x[0], (x[1] + 4095) & ~4095UL, nr == FL_mprotect ? (int)(x[2] & 7) : -1);
+        update_private(x[0], (x[1] + 4095) & ~4095UL, nr == FL_mprotect ? ((x[2] & 7) == 7 ? 3 : (int)(x[2] & 7)) : -1);
     if (nr == FL_mmap && rc < 0) {
         static unsigned mmap_fail_samples[16];
         unsigned idx = rc == -22 ? 0 : rc == -12 ? 1 : rc == -1 ? 2 : 3;

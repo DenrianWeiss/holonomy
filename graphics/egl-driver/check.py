@@ -42,8 +42,17 @@ for name, expected in exports.items():
         lz4 = '-lz4-' in base.name
         if lz4 != (b'fl-rs-lz4-v0' in payload):
             raise ValueError('wrong LZ4 protocol tag')
-        compressed = lz4 or '-zlib' in base.name
-        duplex = lz4 or '-zlib2-' in base.name
+        delta = '-delta-' in base.name
+        if delta != (b'fl-rs-delta-v0' in payload):
+            raise ValueError('wrong delta protocol tag')
+        cache = '-duplex-' in base.name
+        if cache != (b'fl-rs-duplex-v0' in payload):
+            raise ValueError('wrong duplex protocol tag')
+        sparse = '-sparse-' in base.name
+        if sparse != (b'fl-rs-sparse-v0' in payload):
+            raise ValueError('wrong sparse protocol tag')
+        compressed = sparse or cache or delta or lz4 or '-zlib' in base.name
+        duplex = sparse or cache or delta or lz4 or '-zlib2-' in base.name
         if rs != (b'render_service virpipe ready' in payload):
             raise ValueError('wrong RenderService selection policy')
         if not rs and any(s not in payload for s in (b'VTEST_SOCKET_NAME', b'/dev/dri/renderD128')):

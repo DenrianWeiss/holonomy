@@ -80,6 +80,14 @@ static int send_fd_batch(struct packet *p, const uint64_t *offsets, unsigned siz
         count += fd_handle_count(meta[i].kind);
         memset(field, 0, sizeof(uint64_t));
     }
+#if defined(TRACE) && defined(FL_CHILD)
+    if (size == 3 && p->tx.code == 0x14) {
+        static unsigned reports;
+        if (++reports <= 24)
+            TRACE("FL_WEB_FDS from=%u kinds=%u,%u,%u handles=%u\n", p->tx.pid,
+                  meta[0].kind, meta[1].kind, meta[2].kind, count);
+    }
+#endif
     // zx_channel_write consumes supplied handles even on failure.
     return zx_channel_write(tx, 0, meta, size * sizeof *meta, vmos, count) ? -EIO : 0;
 }

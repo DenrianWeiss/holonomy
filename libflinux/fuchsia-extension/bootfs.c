@@ -209,7 +209,7 @@ int map_guest_files(void) {
     rc = locate("data/qemu-virt.bin", &offset, &size);
     char version;
     if (rc != -2 && (rc || size != 1 || zx_vmo_read(guest_bootfs, &version, offset, 1) ||
-                     version != '1' || attach_virt_board(&system_root)))
+                     attach_virt_board(&system_root, version)))
         return -1;
     // Only the QEMU harness provisions this board configuration. Keep
     // the OTA index and its mapped pages immutable, including on fork.

@@ -229,9 +229,9 @@ static long guest_queue_signal(uint64_t *x, int thread) {
         signals[fl_thread_slot(group, pid)].live)
         msg.target = pid;
     int code = msg.user_info[2];
-    // rt_sigqueueinfo permits any thread of the target process; only
-    // rt_tgsigqueueinfo requires the calling TID itself (Linux signal.c).
-    int self_sender = msg.target == pid && (!thread || caller == target);
+    // Compare against the original numeric target before the TID-to-group
+    // normalization above. A remote group can reuse the caller's TID slot.
+    int self_sender = msg.target == pid && caller == target;
     if ((code >= 0 || code == -6) && !self_sender)
         rc = -1;
     else if (msg.target == pid)

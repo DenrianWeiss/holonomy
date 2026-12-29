@@ -1,0 +1,60 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -157,7 +157,7 @@
+    bool zlib_readback;
+    unsigned zlib_transfers;
+    bool lz4;
+-   bool delta, upload_cache;
++   bool delta, upload_cache, sparse;
+    uint8_t *uploads[4];
+    uint32_t sizes[4], next_upload;
+    uint8_t *previous;
+@@ -788,15 +788,17 @@
+ 
+    ctx->debug_name = vtestname;
+    const char *enabled = getenv("FL_VTEST_ZLIB");
+-   bool cache = enabled && !strcmp(enabled, "5");
+-   ctx->upload_cache = cache && !strcmp(vtestname, "fl-rs-duplex-v0");
++   bool sparse = enabled && !strcmp(enabled, "6");
++   ctx->sparse = sparse && !strcmp(vtestname, "fl-rs-sparse-v0");
++   bool cache = sparse || (enabled && !strcmp(enabled, "5"));
++   ctx->upload_cache = ctx->sparse || (cache && !strcmp(vtestname, "fl-rs-duplex-v0"));
+    bool delta = cache || (enabled && !strcmp(enabled, "4"));
+    bool lz4 = delta || (enabled && !strcmp(enabled, "3"));
+    bool duplex = lz4 || (enabled && !strcmp(enabled, "2"));
+    ctx->delta = ctx->upload_cache || (delta && !strcmp(vtestname, "fl-rs-delta-v0"));
+    ctx->lz4 = ctx->delta || (lz4 && !strcmp(vtestname, "fl-rs-lz4-v0"));
+    if (ctx->lz4)
+-      fprintf(stderr, "FL_VTEST_CODEC %s\n", ctx->upload_cache ? "duplex" : ctx->delta ? "delta" : "lz4");
++      fprintf(stderr, "FL_VTEST_CODEC %s\n", ctx->sparse ? "sparse" : ctx->upload_cache ? "duplex" : ctx->delta ? "delta" : "lz4");
+    ctx->zlib_upload = ctx->lz4 || (duplex && !strcmp(vtestname, "fl-rs-zlib2-v0"));
+    ctx->zlib_readback = ctx->zlib_upload ||
+       ((duplex || (enabled && !strcmp(enabled, "1"))) && !strcmp(vtestname, "fl-rs-zlib-v0"));
+@@ -1756,6 +1758,16 @@
+          return -EINVAL;
+       memcpy(data, ctx->uploads[slot], size);
+       return (int)size;
++   }
++   /* Bit 30 denotes an LZ4-compressed XOR, bits 29:28 select history.
++    * Check the reference before decoding or rotating the history ring. */
++   const uint8_t *base = NULL;
++   if (bulk && ctx->sparse && (n & 0x40000000u)) {
++      unsigned index = (n >> 28) & 3;
++      n &= 0x0fffffffu;
++      if (!n || ctx->sizes[index] != size || !ctx->uploads[index])
++         return -EINVAL;
++      base = ctx->uploads[index];
+    }
+    if (n >= size)
+       return -EINVAL;
+@@ -1783,6 +1795,10 @@
+          return -EINVAL;
+    }
+    if (bulk) {
++      if (base) {
++         for (uint32_t i = 0; i < size; ++i)
++            ((uint8_t *)data)[i] ^= base[i];
++      }
+       unsigned slot = ctx->next_upload++ % 4;
+       if (ctx->sizes[slot] != size) {
+          free(ctx->uploads[slot]);

@@ -362,6 +362,10 @@ static long duplicate_file(int fd, int target, int exact, int cloexec) {
 #endif
     handles[target].event = event;
     handles[target].inet_ch = inet_ch;
+    if (file == &inet_socket_node) {
+        inet_fd_fam[target] = inet_fd_fam[description(fd)];
+        strcpy(handles[target].buffer_owner, handles[description(fd)].buffer_owner);
+    }
     handles[target].port = port;
     if (file == &signal_node)
         signal_fd_duplicate(fd, target);
@@ -375,6 +379,7 @@ static long duplicate_file(int fd, int target, int exact, int cloexec) {
     if (file == &block_node)
         ++block_monitor_refs;
     handles[target].kind = handles[fd].kind;
+    handles[target].unix_netns = handles[description(fd)].unix_netns;
     if (file == &socket_node)
         handles[target].ref = handles[description(fd)].ref;
     if (pair) {

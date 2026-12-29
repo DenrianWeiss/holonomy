@@ -10,6 +10,7 @@ int security_open(struct security_file *, const char *);
 long security_write(struct security_file *, uintptr_t, size_t);
 int security_can_map(const char *subject, const char *object);
 const char *security_entry(const char *dir, size_t index, unsigned *type);
+int security_execmem(const char *subject);
 int security_fd_use(const char *receiver, const char *owner);
 int security_stream_connect(const char *subject, const char *server);
 // Check exactly one netlink_kobject_uevent_socket operation in the loaded

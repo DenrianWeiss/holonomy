@@ -15,6 +15,8 @@ struct sessions {
     _Atomic uint64_t available[(FL_PID_LIMIT + 63) / 64];
     _Atomic unsigned refs[FL_PID_LIMIT], generation[FL_PID_LIMIT];
     _Atomic uint64_t parent[FL_PID_LIMIT]; // parent generation and PID
+    _Atomic uint64_t pidns[FL_PID_LIMIT]; // namespace leader generation and outer pid
+    _Atomic unsigned netns[FL_PID_LIMIT];
     struct fl_clock_state clock;
     _Atomic unsigned fanotify_mask;
     struct fl_account_snapshot account_snapshot;
@@ -121,9 +123,16 @@ unsigned fl_session_binder_owner(void) {
     return owner;
 }
 
+#include "session-ns.inc"
 int fl_session_reserve(void) {
+    return fl_session_reserve_ns(0, 0);
+}
+int fl_session_reserve_ns(int newpid, int newnet) {
     if (!sessions)
         return -22;
+    // One private PID level per supervisor tree. Reject nesting explicitly.
+    if (newpid && sessions->pidns[self])
+        return -28;
     unsigned id = sessions->next;
     while (id < FL_PID_LIMIT &&
            !atomic_compare_exchange_weak(&sessions->next, &id, id + 1)) {}
@@ -146,6 +155,8 @@ int fl_session_reserve(void) {
     atomic_fetch_add(&sessions->refs[(unsigned)inherited], 1);
     sessions->generation[id] = generation;
     sessions->parent[id] = pair(sessions->generation[self], self);
+    sessions->pidns[id] = newpid ? pair(generation, id) : sessions->pidns[self];
+    sessions->netns[id] = newnet ? generation : sessions->netns[self];
     sessions->member[id] = inherited;
     return (int)id;
 }
@@ -169,6 +180,8 @@ int fl_session_reap(int pid, unsigned generation) {
     if (tty)
         drop_ref((unsigned)tty);
     drop_member(atomic_exchange(&sessions->member[pid], 0));
+    sessions->netns[pid] = 0;
+    sessions->pidns[pid] = 0;
     drop_ref(pid);
     return 0;
 }

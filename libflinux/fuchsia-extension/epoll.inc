@@ -1446,6 +1446,24 @@ static long wait_interest(int owner, uintptr_t dst, int limit, zx_time_t deadlin
             error = -EP_EFAULT;
             break;
         }
+#ifdef FL_WEB_POLL_TRACE
+        unsigned client = atomic_load_explicit(&web_client_pid, memory_order_relaxed);
+        if (client && w->target >= 0) {
+            static unsigned samples[256];
+            unsigned hit = ++samples[(unsigned)w->target % 256];
+            if (hit <= 2 || !(hit & (hit - 1))) {
+                const struct file *f = by_fd(w->target);
+                const char *kind = f == &socket_node ? "unix" : f == &inet_socket_node ? "inet" :
+                    f == &event_node ? "event" : f == &timer_node ? "timer" :
+                    f == &epoll_node ? "epoll" : "other";
+                char msg[180];
+                snprintf(msg, sizeof msg, "FL_WEB_POLL pid=%u tid=%u ep=%d fd=%d kind=%s mask=%x ready=%x n=%u ms=%ld\n",
+                         client, fl_signal_reader(), owner, w->target, kind, w->mask,
+                         (unsigned)event[0], hit, (long)(zx_clock_get_monotonic()/1000000));
+                zx_debug_write(msg, strlen(msg));
+            }
+        }
+#endif
         seen[slot / 64] |= 1ULL << (slot % 64);
         if (r->mask & EP_BIT_ONESHOT) {
             r->disabled = 1;

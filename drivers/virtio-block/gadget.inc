@@ -2,6 +2,7 @@
 // virtio-console MULTIPORT transport for FunctionFS and optional vtest.
 // Port zero is reserved. Device 3, control queues 2/3, data queues 4..7 and optional renderer queue pairs from 8.
 #include "../ipc/virgl.h"
+#include "render-tx.h"
 #include "../fuchsia-extension/trace-port.h"
 // The launcher owns DMA and the producer side of the supervisor-only sockets.
 enum { VG_COUNT = FL_TRACE_PORT, VG_SLOTS = 8, VG_MTU = 65536, VG_RENDER_BYTES = 256 * 1024 };
@@ -19,6 +20,7 @@ struct vg_port {
     unsigned ready, named, connected, online;
     size_t offset;
     uint16_t render_read;
+    struct vg_tx render_tx;
 };
 static struct {
     volatile uint32_t *regs;
@@ -100,6 +102,48 @@ static int vg_render_receive(unsigned queue, struct vg_port *p, uint64_t *total,
         vg_render_post(queue, id);
     }
     if (p->render_read != start) {
+        BARRIER();
+        REG(0x50) = queue;
+        *busy = 1;
+    }
+    return 0;
+}
+// Pipeline renderer uploads without growing the pinned DMA region. Unlike
+// RX, publish all freshly filled descriptors with a single MMIO kick.
+static int vg_render_send(unsigned queue, struct vg_port *p, uint64_t *total, int *busy) {
+    enum { slice = VG_RENDER_BYTES / VG_TX_SLOTS };
+    _Static_assert(VG_TX_SLOTS <= VG_SLOTS, "renderer queue capacity");
+    volatile uint32_t *regs = vg.regs;
+    volatile struct vg_ring *r = &vg.rings[queue - 2];
+    struct vg_tx *tx = &p->render_tx;
+    uint16_t used = r->used;
+    BARRIER();
+    while (tx->consumed != used) {
+        unsigned slot = tx->consumed % VG_SLOTS;
+        if (vg_tx_release(tx, r->response[slot].id))
+            return ZX_ERR_IO;
+    }
+    uint16_t start = r->avail, seq = start;
+    for (unsigned id; (id = vg_tx_next(tx)) < VG_TX_SLOTS;) {
+        size_t got = 0;
+        int rc = zx_socket_read(p->tx, 0, (void *)(r->data + id * slice), slice, &got);
+        if (rc == ZX_ERR_SHOULD_WAIT)
+            break;
+        if (rc)
+            return rc;
+        if (!got)
+            break;
+        r->desc[id] = (struct descriptor){vg.pa + (queue - 2) * sizeof *r +
+            offsetof(struct vg_ring, data) + id * slice, (uint32_t)got, 0, 0};
+        r->ring[seq++ % VG_SLOTS] = id;
+        tx->pending |= 1u << id;
+        *total += got;
+        if (got < slice)
+            break;
+    }
+    if (seq != start) {
+        BARRIER();
+        r->avail = seq;
         BARRIER();
         REG(0x50) = queue;
         *busy = 1;
@@ -223,10 +267,11 @@ static int vg_worker(void *arg) {
     (void)arg;
     volatile uint32_t *regs = vg.regs;
     uint64_t uploaded = 0, downloaded = 0, sampled = 0;
-    zx_time_t hot_until = 0, next_report = 0;
+    zx_time_t hot_until = 0, reply_until = 0, next_report = 0;
     int rc = vg_send_ctrl(UINT32_MAX, 0);
     while (!rc && !atomic_load(&vg.stop)) {
         int busy = 0;
+        uint64_t prior = uploaded + downloaded;
         // Queue completions are visible in coherent RAM. Avoid trapping to
         // the hypervisor just to read and clear an empty interrupt register.
         for (unsigned k = 0; k < VG_SLOTS && vg.ctrl_read != vg.rings->used; ++k) {
@@ -282,19 +327,23 @@ static int vg_worker(void *arg) {
             }
             if (!p->online)
                 continue;
+            if (i >= 8) {
+                rc = vg_render_send(i + 1, p, &uploaded, &busy);
+                if (rc)
+                    break;
+                continue;
+            }
             ++r;
             if (r->used == r->avail) {
                 BARRIER();
                 size_t got = 0;
                 int err = zx_socket_read(p->tx, 0, (void *)r->data,
-                                         i >= 8 ? VG_RENDER_BYTES : VG_MTU, &got);
+                                         VG_MTU, &got);
                 if (err && err != ZX_ERR_SHOULD_WAIT) {
                     rc = err;
                     break;
                 }
                 if (got) {
-                    if (i >= 8)
-                        uploaded += got;
                     vg_post(i + 1, got);
                     busy = 1;
                 }
@@ -311,8 +360,16 @@ static int vg_worker(void *arg) {
             zx_time_t now = zx_clock_get_monotonic();
             if (busy)
                 hot_until = now + 10000000;
+            // Full-frame GETs can spend tens of milliseconds in Metal
+            // and LZ4 before the first reply descriptor becomes visible.
+            // Keep the short tail specific to renderer traffic. Idle
+            // sockets still sleep, and local commands wake immediately.
+            if (uploaded + downloaded != prior)
+                reply_until = now + 64000000;
             if (now < hot_until)
                 pause = 50000;
+            else if (now < reply_until)
+                pause = 200000;
             else if (!usb_online)
                 pause = 10000000;
             if (now >= next_report && uploaded + downloaded != sampled) {
@@ -329,9 +386,17 @@ static int vg_worker(void *arg) {
             unsigned count = 0;
             // Do not wake for individual log lines. Coalesce for up to 10 ms.
             for (unsigned j = 2; j < vg.count && j < FL_TRACE_PORT - 1; ++j) {
-                volatile struct vg_ring *tx = &vg.rings[3 + 2 * j];
-                if (vg.port[j].online && tx->avail == tx->used)
-                    items[count++] = (zx_wait_item_t){vg.port[j].tx, ZX_SOCKET_READABLE, 0};
+                struct vg_port *p = &vg.port[j];
+                if (!p->online)
+                    continue;
+                zx_signals_t signals = p->render_tx.pending != VG_TX_FULL ? ZX_SOCKET_READABLE : 0;
+                // RX ring starts at queue 4 + 2*j, indexed from queue 2.
+                // If a completed descriptor could not fit, wait for space
+                // instead of sleeping through the consumer's next read.
+                if (p->render_read != vg.rings[2 + 2*j].used)
+                    signals |= ZX_SOCKET_WRITABLE;
+                if (signals)
+                    items[count++] = (zx_wait_item_t){p->tx, signals, 0};
             }
             if (count)
                 zx_object_wait_many(items, count, zx_deadline_after(pause));

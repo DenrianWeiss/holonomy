@@ -86,9 +86,9 @@ int hub_binder_wait_context(zx_time_t deadline);
 int hub_binder_boot_waiters(void);
 void hub_set_inet_control(zx_handle_t h);
 // Consumes ch_srv on both success and failure.
-int hub_inet_open_with_caps(int family, int type, int protocol, uint64_t caps,
+int hub_inet_open_with_caps(int family, int type, int protocol, uint64_t caps, unsigned netns,
                             zx_handle_t ch_srv, zx_handle_t *ev_out);
-int hub_inet_open(int family, int type, int protocol, zx_handle_t ch_srv, zx_handle_t *ev_out);
+int hub_inet_open(int family, int type, int protocol, unsigned netns, zx_handle_t ch_srv, zx_handle_t *ev_out);
 zx_handle_t hub_client(void);
 zx_handle_t hub_child(unsigned pid, unsigned generation);
 int guest_directory_child(unsigned child, unsigned generation, unsigned uid);

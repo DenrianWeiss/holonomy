@@ -3,7 +3,7 @@
 // VMO names are object-wide. Linux names apply to individual mappings
 // or subranges, so track them under the guest VM gate.
 #include <liblinux/fl_port.h>
-enum { VMA_FILE = 1, VMA_SHARED = 2, VMA_ROM_NX = 4, VMA_NAME_MAX = 80 };
+enum { VMA_FILE = 1, VMA_SHARED = 2, VMA_ROM_NX = 4, VMA_CODE = 8, VMA_SWITCH = 16, VMA_NAME_MAX = 80 };
 struct vma_label {
     size_t refs;
     zx_koid_t parameter;
@@ -198,6 +198,12 @@ static void vma_reset(void) {
     vmas = NULL;
     vma_capacity = 0;
 }
+// HAP library mappings are backed by archive members outside the ROM index.
+// Keep their validated names across fork for maps and ELF stack unwinding.
+extern int fl_haplib_mapping(const struct file *, const char *) __attribute__((weak));
+static int vma_hap_path(const struct file *file, const char *path) {
+    return fl_haplib_mapping && fl_haplib_mapping(file, path);
+}
 static int vma_public_path(const char *path) {
     return (!strncmp(path, "/system/", 8) || !strncmp(path, "/vendor/", 8) ||
             !strncmp(path, "/chipset/", 9)) && !strstr(path, "/../") &&
@@ -210,12 +216,12 @@ static int vma_public_path(const char *path) {
 uintptr_t guest_vma_image_base(uintptr_t pc) {
     size_t i = vma_find(pc);
     if (i == vma_count || pc < vmas[i].start || !(vmas[i].flags & VMA_FILE) ||
-        !vmas[i].label || !vma_public_path(vmas[i].label->text))
+        !vmas[i].label || (!vma_public_path(vmas[i].label->text) && !vma_hap_path(NULL, vmas[i].label->text)))
         return 0;
     const char *name = vmas[i].label->text;
     for (unsigned n = 0; n < 64; ++n) {
         const struct vma_region *r = &vmas[i];
-        if (pc - r->start > (64UL << 20))
+        if (pc - r->start > (512UL << 20))
             break;
         if ((r->flags & VMA_FILE) && !r->offset && r->label &&
             !strcmp(name, r->label->text))
@@ -230,7 +236,7 @@ static struct vma_region *vma_record(uintptr_t start, size_t size, unsigned flag
                        uint64_t offset, const struct file *file) {
     size_t i = vma_forget(start, start + size);
     struct vma_label *label = NULL;
-    if (file && file->path && (parameter_path(file->path) ||
+    if (file && file->path && (parameter_path(file->path) || vma_hap_path(file, file->path) ||
         (vma_public_path(file->path) && lookup(file->path) == file)))
         label = vma_text(file->path);
     vma_insert(i, (struct vma_region){start, start + size, offset, flags, label, 0, NULL});
@@ -481,7 +487,7 @@ int guest_vma_restore(uint32_t vmo, size_t end, size_t bytes) {
             goto fail;
         memcpy(&w, buf + pos, sizeof w);
         pos += sizeof w;
-        if (w.flags > 7 || ((w.flags & VMA_ROM_NX) && !(w.flags & VMA_FILE)) || w.end <= w.start || (w.end & 4095) ||
+        if ((w.flags > 7 && w.flags != VMA_CODE && w.flags != (VMA_CODE | VMA_SWITCH)) || ((w.flags & VMA_ROM_NX) && !(w.flags & VMA_FILE)) || w.end <= w.start || (w.end & 4095) ||
             (vma_count && vmas[vma_count - 1].end > w.start) ||
             (!inside(w.start, w.end - w.start) && !(low && low_range(w.start, w.end - w.start))) ||
             w.len > bytes - pos || w.len > (w.flags & VMA_FILE ? 512 : VMA_NAME_MAX) ||
@@ -491,7 +497,7 @@ int guest_vma_restore(uint32_t vmo, size_t end, size_t bytes) {
         if (w.len) {
             char *text = (char *)buf + pos;
             if (text[w.len - 1] || memchr(text, 0, w.len - 1) ||
-                !(w.flags & VMA_FILE ? vma_public_path(text) || parameter_path(text)
+                !(w.flags & VMA_FILE ? vma_public_path(text) || parameter_path(text) || vma_hap_path(NULL, text)
                                     : vma_valid_name(text)))
                 goto fail;
             label = vma_text(text);

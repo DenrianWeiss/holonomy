@@ -297,6 +297,8 @@ static void pace_observer(zx_time_t start, unsigned rows, unsigned batch) {
             zx_nanosleep(due);
     }
 }
+static int fork_hold_peers(void);
+static void fork_release_peers(void);
 #include "fork.inc"
 static unsigned cgroup_handle_provider(unsigned id) {
     if (!id || id >= FL_PID_LIMIT)
@@ -586,10 +588,12 @@ static int cg_setaffinity(unsigned target, unsigned long mask);
 #endif
 static int sched_apply_profile(unsigned slot, int zprio);
 #include "identity.inc"
+#include "pidns.inc"
 #include "statx.inc"
 const char *exe_path = "/bin/init_early";
 static char strings[64][512] = {"/init"};
 static unsigned argc = 1, total = 1;
+#include "storage-client.inc"
 const struct file *guest_exec_at(int dirfd, const char *name, int follow, char out[512]);
 static int capture(uintptr_t ptr) {
     if (!ptr)
@@ -668,6 +672,12 @@ void fl_syscap_failure(unsigned tid) {
     LOG("FL_SYSCAP pid=%d tid=%u frame=unmatched\n", pid, tid);
 }
 #include "membarrier.inc"
+#ifdef FL_FORK_HOLD_PEERS
+#include "fork-hold.inc"
+#else
+static int fork_hold_peers(void) { return 0; }
+static void fork_release_peers(void) {}
+#endif
 #include "bbox-stack.inc"
 // Preserve the earliest readable values. Threads can continue in restricted
 // mode while the faulting supervisor waits for gate. A peer PC denotes its
@@ -677,7 +687,7 @@ struct fault_sample {
     uintptr_t object, table;
     uint32_t lock;
     int stack_rc, head_rc, lock_rc, arena_rc;
-    unsigned peers, live_peers, running_peers;
+    unsigned peers, live_peers, running_peers, unlink;
     struct { unsigned slot, running; uintptr_t pc; } peer[32];
 };
 static void sample_fault(struct fault_sample *s, const zx_restricted_state_t *st,
@@ -690,9 +700,16 @@ static void sample_fault(struct fault_sample *s, const zx_restricted_state_t *st
     // pointer at [ld+0x21b6c0 + 8*(word & 4095)] before trylock.
     int extent = ld && st->x[30] == ld + 0xbb488 &&
                  (st->pc == ld + 0x1e8078 || (st->pc >= ld + 0xbb488 && st->pc <= ld + 0xbb4a8));
-    s->object = st->x[extent ? 21 : 8];
+    // This ROM's mallocng alloc_slot unlinks x10 via [x9+8] = x8
+    // followed by [x8] = x9. x8 is the next link, often NULL at a trap.
+    int unlink = ld && (st->pc == ld + 0x188244 || st->pc == ld + 0x18824c);
+    s->object = st->x[extent ? 21 : unlink ? 10 : 8];
     s->head_rc = __arch_copy_from_user(s->head, (void *)s->object, sizeof s->head);
-    if (extent && !s->head_rc) {
+    if (unlink) {
+        s->unlink = 1;
+        s->table = st->x[22];
+        s->arena_rc = __arch_copy_from_user(&s->arena, (void *)s->table, sizeof s->arena);
+    } else if (extent && !s->head_rc) {
         s->table = ld + 0x21b6c0 + (s->head[0] & 4095) * 8;
         s->arena_rc = __arch_copy_from_user(&s->arena, (void *)s->table, sizeof s->arena);
     }
@@ -757,7 +774,10 @@ static void report_fault_sample(const struct fault_sample *s, int tid) {
     LOG("FL_TRAP pid=%d tid=%d stack_rc=%d mlock=%x lock_rc=%d obj=%lx head_rc=%d head=%lx %lx %lx %lx\n",
         pid, tid, s->stack_rc, s->lock, s->lock_rc, s->object, s->head_rc,
         s->head[0], s->head[1], s->head[2], s->head[3]);
-    if (s->table)
+    if (s->unlink)
+        LOG("FL_TRAP_MALLOCNG pid=%d slot=%lx active=%lx same=%d rc=%d\n", pid, s->table,
+            s->arena, s->arena_rc ? -1 : s->arena == s->object, s->arena_rc);
+    else if (s->table)
         LOG("FL_TRAP_ARENA pid=%d slot=%lx arena=%lx rc=%d\n", pid, s->table, s->arena, s->arena_rc);
     for (unsigned i = 0; i < 16; i += 4)
         LOG("FL_TRAP_STACK pid=%d off=%u words=%lx %lx %lx %lx\n", pid, i * 8,
@@ -1422,6 +1442,15 @@ restart:
                        AT_SYSINFO_EHDR, 0,
                        AT_NULL,   0};
     uintptr_t args[128] = {argc};
+    storage_load.client = NULL;
+    storage_load.text = 0;
+    if (!strcmp(exe_path, STORAGE_DAEMON_PATH)) {
+        storage_load.client = storage_client(prog, interp, guest_domain(),
+            !cred.uid && !cred.gid && !cred.ruid && !cred.rgid);
+        int added = storage_load.client && storage_add_env(strings, argc, &total,
+            sizeof strings / sizeof strings[0]);
+        LOG("FL_STORAGE_CLIENT pid=%d matched=%d preload=%d\n", pid, !!storage_load.client, added);
+    }
     _Static_assert(3 + sizeof strings / sizeof strings[0] + sizeof aux / sizeof aux[0] <=
                    sizeof args / sizeof args[0], "argc, argv, envp and auxv must fit");
     unsigned count = 1;
@@ -1465,6 +1494,13 @@ resume:;
     atomic_store_explicit(&trace_app, init.base, memory_order_release);
     atomic_store_explicit(&trace_ld, ld.base ? ld.base : init.base, memory_order_relaxed);
     TRY(zircon_linux_bind(pid, tid));
+    // Linux schedule_tail writes only into the child's restored mm. As
+    // with put_user there, an inaccessible destination cannot undo fork.
+    if (fork_t0 && fork_set_tid) {
+        int local_tid = fl_pidns_inner(pid);
+        (void)__arch_copy_to_user((void *)fork_set_tid, &local_tid, sizeof local_tid);
+        fork_set_tid = 0;
+    }
     fl_mlock_bind(&locked);
     reader_tid = tid;
     resources.tid = tid;
@@ -1518,6 +1554,7 @@ resume:;
     int trace_detector = !strcmp(exe_path, "/system/bin/bootdetector");
     if (trace_detector)
         sample_spawn_runtime();
+    int web_launcher = !strcmp(exe_path, "/system/bin/nwebspawn");
     int spawn_image = !strcmp(exe_path, "/system/bin/appspawn");
     int trace_spawn = spawn_image && !strcmp(guest_domain(), "u:r:appspawn:s0");
     // Accumulate short loader calls on the AppSpawn leader as well as slow
@@ -1532,7 +1569,8 @@ resume:;
     } preload = {0};
     int trace_leader = trace_spawn && tid == pid;
     int render_io = !strcmp(guest_domain(), "u:r:render_service:s0");
-    int watch_mode = !strcmp(guest_domain(), "u:r:distributeddata:s0") ? 3 :
+    int watch_mode = web_launcher && pidns_root ? 4 :
+                     !strcmp(guest_domain(), "u:r:distributeddata:s0") ? 3 :
                      (render_io || !strcmp(guest_domain(), "u:r:multimodalinput:s0")) ? 2 : trace_spawn;
     // Only the fork leader until a four-byte write after unshare. Accumulate
     // across short calls too. Wall times include scheduling, CPU/ready do not
@@ -1593,9 +1631,24 @@ resume:;
         long entered_ns = zx_clock_get_monotonic();
         atomic_store_explicit(&fl_eg_in_ms, entered_ns / 1000000, memory_order_relaxed);
         int reason = enter_guest(epoch, &fp);
+        // The page-fault retry below may immediately re-enter restricted
+        // mode. Normalize kernel output before ANY retry or signal delivery.
+        unsigned extra = restricted_exit_flags(state, reason);
+        if (extra && !flag_samples++)
+            LOG("FL_RESTRICTED_FLAGS pid=%d tid=%d reason=%d extra=%x\n", pid, tid, reason, extra);
         struct fault_sample trap;
-        if (reason == ZX_RESTRICTED_REASON_EXCEPTION)
+        if (reason == ZX_RESTRICTED_REASON_EXCEPTION) {
+            if (web_launcher) {
+                const zx_exception_report_t *rep = &((zx_restricted_exception_t *)state)->exception;
+                zx_arm64_exc_data_t arm = rep->context.arch.u.arm_64;
+                GATE_LOCK();
+                int retry = guest_code_fault(arm.far, arm.esr);
+                GATE_UNLOCK();
+                if (retry)
+                    continue;
+            }
             sample_fault(&trap, state, epoch, ld.base);
+        }
         long returned_ns = zx_clock_get_monotonic();
         atomic_store_explicit(&fl_eg_out_ms, returned_ns / 1000000, memory_order_relaxed);
         if (trace_leader) {
@@ -1604,9 +1657,6 @@ resume:;
             preload.guest += returned_ns - entered_ns;
         }
         atomic_store_explicit(&fl_eg_reason, reason, memory_order_relaxed);
-        unsigned extra = restricted_exit_flags(state, reason);
-        if (extra && !flag_samples++)
-            LOG("FL_RESTRICTED_FLAGS pid=%d tid=%d reason=%d extra=%x\n", pid, tid, reason, extra);
         if (reason == ZX_ERR_BAD_STATE) {
             // As in Starnix restricted_enter_loop, invalid guest registers
             // force SIGSEGV/SI_KERNEL. If even the handler cannot enter,
@@ -1643,8 +1693,12 @@ resume:;
             struct fl_fault fault = decode_fault(report->header.type, arm.esr, state->pc, arm.far);
             GATE_LOCK();
             report_fault_views(&trap, state, tid);
-            guest_memory_trap_maps(arm.far, state->sp, trap.object, trap.arena);
-            report_fault_sample(&trap, tid);
+            // Match guest_memory_fault_diag: the protector failure path
+            // can leave guard bytes on the stack and in comparison registers.
+            if (!ld.base || state->pc - ld.base != 0xb78e4 || arm.far) {
+                guest_memory_trap_maps(arm.far, state->sp, trap.object, trap.unlink ? 0 : trap.arena);
+                report_fault_sample(&trap, tid);
+            }
             if (fault.sig == 11 && fault.code == 1 && guest_shared_eof_fault(arm.far))
                 fault = (struct fl_fault){7, 2, arm.far, arm.esr}; // SIGBUS, BUS_ADRERR
             uintptr_t module_off = 0;
@@ -1776,6 +1830,27 @@ resume:;
         // branch and the normal completion and signal path below it.
         if (nr == FL_gettid || nr == FL_getpid) {
             result = nr == FL_gettid ? zircon_linux_tid() : zircon_linux_pid();
+            if (pidns_root && result == pidns_root)
+                result = 1;
+            goto syscall_completed;
+        }
+        uint64_t ns_args[6];
+        if (pidns_root) {
+            int status = pidns_translate(nr, x, ns_args);
+            if (status < 0) {
+                result = status;
+                goto syscall_completed;
+            }
+            if (status)
+                x = ns_args;
+        }
+        // Private wait/wake operations use the local queue lock and checked
+        // user copies. Preserve block notifications and signal interruption
+        // inside futex_call, plus full tracing for watched system services.
+        if (nr == FL_futex && !sample && !watch_install && !watch_push &&
+            ((unsigned)x[1] == 128u || (unsigned)x[1] == 129u ||
+             (unsigned)x[1] == 137u || (unsigned)x[1] == 138u)) {
+            result = futex_call(x);
             goto syscall_completed;
         }
         // Read-only clocks have no descriptor or DAC dependency. guest_clock
@@ -1875,6 +1950,13 @@ resume:;
                     break;
                 }
             }
+            if (web_launcher)
+                for (unsigned j = 0; j < 32; ++j) {
+                    struct history h = history[(i + j) % 32];
+                    LOG("FL_WEB_ABORT pid=%d nr=%ld rc=%ld len=%lx prot=%lx flags=%lx\n",
+                        pid, h.nr, h.rc, h.nr == FL_mmap || h.nr == FL_mprotect ? h.b : 0L,
+                        h.nr == FL_mmap || h.nr == FL_mprotect ? h.c : 0L, h.nr == FL_mmap ? h.d : 0L);
+                }
             trace_self_abort(tid, state);
             frame_abort_detail(guest_interpreter_base(), state->pc, state->sp, x[29], pid, tid);
         }
@@ -2197,6 +2279,8 @@ resume:;
             result = capture(envp_arg);
             if (result)
                 break;
+            if (!strcmp(exe_path, STORAGE_DAEMON_PATH))
+                storage_drop_env(strings, argc, &total);
             LOG("FL_ARGS argc=%u argv0=%s argv1=%s\n", argc, strings[0],
                 argc > 1 ? strings[1] : "");
             int script = script_args(next->data, next->size, path, strings, &argc, &total);
@@ -2338,10 +2422,10 @@ resume:;
         case FL_set_tid_address:
             resources.clear = x[0];
             current_clear_tid = x[0];
-            result = tid;
+            result = pidns_root == tid ? 1 : tid;
             break;
         case FL_getppid:
-            result = fl_session_parent();
+            result = pidns_root ? fl_pidns_inner(fl_session_parent()) : fl_session_parent();
             break;
 
         case FL_getrandom: {
@@ -2543,6 +2627,24 @@ resume:;
             guest_vm_caller(tid, state->pc, x[30]);
             result = vm_call(nr, x);
             guest_vm_caller(0, 0, 0);
+            if (web_launcher && (nr == FL_mmap || nr == FL_mprotect || nr == FL_madvise ||
+                                 nr == FL_munmap) && (x[1] >= (1UL << 30) || result < 0 ||
+                                 (nr == FL_mprotect && (x[2] & 4) && x[1] >= (1UL << 20)))) {
+                static unsigned web_vm_count;
+                if (++web_vm_count <= 20 || result < 0 || (nr == FL_mprotect && x[2] & 4))
+                    LOG("FL_WEB_VM pid=%d nr=%ld addr=%lx len=%lx opt=%lx rc=%ld\n",
+                        pid, nr, x[0], x[1], x[2], result);
+            }
+            if (storage_load.client && result >= 0) {
+                if (nr == FL_mmap && !(x[3] & 32) && (x[2] & 4) &&
+                    by_fd(x[4]) == storage_load.client) {
+                    storage_load.text = result;
+                    LOG("FL_STORAGE_CLIENT pid=%d text=mapped\n", pid);
+                } else if (nr == FL_munmap && storage_load.text && storage_load.text - x[0] < x[1]) {
+                    storage_load.text = 0;
+                    LOG("FL_STORAGE_CLIENT pid=%d text=unmapped\n", pid);
+                }
+            }
             zx_time_t done_ns = (timing || map_timing) ? zx_clock_get_monotonic() : 0;
             if (map_timing) {
                 long elapsed = done_ns - entered_ns;
@@ -2627,6 +2729,33 @@ resume:;
     syscall_completed:
         if (result == -38)
             result = fl_call(nr, x[0], x[1], x[2], x[3], x[4], x[5]);
+        x = state->x;
+        if (pidns_root && result > 0 &&
+            (nr == FL_getpgid || nr == FL_getsid || nr == FL_setsid))
+            result = fl_pidns_inner((int)result);
+        if (tid == pid && trace_spawn && nr == FL_read) {
+            static unsigned reads;
+            ++reads;
+            if (!(reads & (reads - 1))) {
+                char name[16] = {0};
+                GATE_LOCK();
+                proc_task_comm(1, name);
+                GATE_UNLOCK();
+                if (!strcmp(name, "ei.hmos.browser"))
+                    LOG("FL_WEB_READ pid=%d fd=%d size=%lu rc=%ld n=%u ms=%ld\n",
+                        pid, (int)x[0], x[2], result, reads, sc_start_ms);
+            }
+        }
+        if (web_launcher && (nr == FL_clone || nr == FL_listen || nr == FL_accept ||
+            nr == FL_accept4 || nr == FL_recvmsg || nr == FL_sendmsg || nr == FL_unshare ||
+            nr == FL_setns || nr == FL_chroot || nr == FL_execve || nr == FL_exit_group ||
+            (result < 0 && (nr == FL_setuid || nr == FL_setgid || nr == FL_capset)))) {
+            static atomic_uint web_events;
+            unsigned n = atomic_fetch_add(&web_events, 1);
+            if (n < 128 || nr == FL_clone)
+                LOG("FL_WEB_SVC pid=%d nr=%ld arg=%x rc=%ld ms=%ld\n",pid,nr,
+                    nr == FL_clone || nr == FL_unshare ? (unsigned)x[0] : 0, result, sc_start_ms);
+        }
         if (nr == FL_mount && result < 0) {
             static atomic_uint mount_fail_n;
             unsigned n = atomic_fetch_add(&mount_fail_n, 1) + 1;

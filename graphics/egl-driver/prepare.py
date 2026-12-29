@@ -55,6 +55,8 @@ edit('drivers/dri2/egl_dri2.c', 'ret = dri2_initialize_ohos(disp);',
 dri = 'drivers/dri2/'
 dest = root / 'src/egl' / dri / 'oh_window.h'
 content = Path(__file__).with_name('oh_window.h').read_bytes()
+if len(sys.argv)>2 and sys.argv[2] == 'virgl-rs-sparse':
+    content = b'#define FL_OH_SMALL_DAMAGE 1\n' + content
 if not dest.exists() or dest.read_bytes() != content:
     dest.write_bytes(content)
 edit(dri + 'egl_dri2.h', 'char *swrast_device_buffer;', 'char *swrast_device_buffer;\n   bool oh_frame_ready;')
@@ -114,4 +116,71 @@ if root.name == 'egl-virgl-src':
     from virgl import install_virgl
     mode = sys.argv[2]
     install_virgl(root, mode.startswith('virgl-rs'),
-                  {'virgl-rs-zlib': 1, 'virgl-rs-zlib2': 2, 'virgl-rs-lz4': 3}.get(mode, 0))
+                  {'virgl-rs-zlib': 1, 'virgl-rs-zlib2': 2, 'virgl-rs-lz4': 3, 'virgl-rs-delta': 4, 'virgl-rs-duplex': 5, 'virgl-rs-sparse': 6}.get(mode, 0))
+
+# Trace only bounded numeric EGL context attributes. Keep eglGetError intact.
+marker = '   context = disp->Driver->CreateContext(disp, conf, share, attrib_list);'
+edit('main/eglapi.c', 'PUBLIC EGLContext EGLAPIENTRY\neglCreateContext(',
+     '''#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <stdio.h>
+static void
+oh_context_report(EGLBoolean ok, _EGLConfig *config, EGLBoolean shared, const EGLint *attrs)
+{
+#ifdef FL_EGL_BOOT_TRACE
+   static unsigned calls;
+   unsigned n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+   if (n > 12 && (n & (n - 1)))
+      return;
+   int saved = errno;
+   char line[320];
+   int used = snprintf(line, sizeof line, "FL_EGL_CTX pid=%d n=%u err=%x config=%d render=%x share=%d attrs=",
+                       getpid(), n, ok ? EGL_SUCCESS : _eglGetCurrentThread()->LastError,
+                       config ? config->ConfigID : 0, config ? config->RenderableType : 0, shared);
+   for (unsigned i = 0; attrs && i < 24 && attrs[i] != EGL_NONE && used > 0 &&
+        (unsigned)used < sizeof line - 24; i += 2)
+      used += snprintf(line + used, sizeof line - used, "%x/%x,", attrs[i], attrs[i+1]);
+   int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+   if (fd >= 0) {
+      if (used > 0 && (unsigned)used < sizeof line)
+         (void)write(fd, line, used);
+      close(fd);
+   }
+   errno = saved;
+#endif
+}
+
+PUBLIC EGLContext EGLAPIENTRY
+eglCreateContext(''')
+edit('main/eglapi.c', marker, marker + '\n   oh_context_report(context != NULL, conf, share != NULL, attrib_list);')
+
+# EGL_EXT_create_context_robustness exposes a reset strategy independently
+# of robust buffer access. The latter stays under the driver's normal check.
+sp = '../gallium/drivers/softpipe/'
+(root/'src/egl'/sp/'oh_reset.h').write_bytes(Path(__file__).with_name('oh_reset.h').read_bytes())
+edit(sp+'sp_screen.h', '#include "pipe/p_screen.h"', '#include "pipe/p_screen.h"\n#include "oh_reset.h"')
+edit(sp+'sp_screen.h', '   unsigned timestamp;', '   unsigned timestamp;\n   unsigned reset_epoch;')
+edit(sp+'sp_screen.c', '   caps->npot_textures = true;', '''   caps->device_reset_status_query = true;
+   caps->npot_textures = true;''')
+edit(sp+'sp_context.h', '   struct pipe_context pipe;', '   struct pipe_context pipe;\n   unsigned reset_seen;')
+marker = 'struct pipe_context *\nsoftpipe_create_context('
+edit(sp+'sp_context.c', marker, '''static enum pipe_reset_status
+oh_softpipe_reset_status(struct pipe_context *pipe)
+{
+   return oh_reset_poll(&softpipe_screen(pipe->screen)->reset_epoch,
+                        &softpipe_context(pipe)->reset_seen)
+             ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
+}
+
+''' + marker)
+edit(sp+'sp_context.c', '   softpipe->pipe.destroy = softpipe_destroy;', '''   softpipe->reset_seen = oh_reset_epoch(&sp_screen->reset_epoch);
+   softpipe->pipe.get_device_reset_status = oh_softpipe_reset_status;
+   softpipe->pipe.destroy = softpipe_destroy;''')
+edit(sp+'sp_texture.c', '      map = winsys->displaytarget_map(winsys, spr->dt, usage);', '''      int saved_errno = errno;
+      errno = 0;
+      map = winsys->displaytarget_map(winsys, spr->dt, usage);
+      if (!map)
+         oh_reset_map_error(&softpipe_screen(pipe->screen)->reset_epoch, errno);
+      else
+         errno = saved_errno;''')

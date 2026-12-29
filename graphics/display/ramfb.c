@@ -74,7 +74,7 @@ int display_start(zx_handle_t mmio, zx_handle_t bti) {
                             ZX_RIGHT_READ | ZX_RIGHT_WRITE | ZX_RIGHT_MAP | ZX_RIGHT_DUPLICATE |
                                 ZX_RIGHT_TRANSFER | ZX_RIGHT_GET_PROPERTY,
                             &guest_fb));
-    static const char msg[] = "FL_DISPLAY scanout 1024x600 XRGB8888\n";
+    static const char msg[] = "FL_DISPLAY scanout " FB_TAG " XRGB8888\n";
     zx_debug_write(msg, sizeof msg - 1);
     return 0;
 }

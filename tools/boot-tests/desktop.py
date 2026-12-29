@@ -1497,7 +1497,7 @@ def milestones(log):
 
 def capture_summary(ppm):
     """Validate a QEMU P6 dump in either qemu_display.integrated_size mode."""
-    for width, height in ((1024, 600), (2560, 1440)):
+    for width, height in ((1024, 600), (1920, 1080), (2560, 1440)):
         header = f'P6\n{width} {height}\n255\n'.encode('ascii')
         if len(ppm) == len(header) + width * height * 3 and ppm.startswith(header):
             break
