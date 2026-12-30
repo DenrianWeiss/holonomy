@@ -33,9 +33,20 @@ static int gadget_monitor(void *arg) {
 // A renderer has exactly one stateful stream. The hub transfers its handle
 // once and never lends a second client the same renderer context.
 static _Atomic zx_handle_t vtest_stream[FL_VTEST_SESSIONS];
+#if FL_HOST_DISPLAY
+#include "virgl-mux.inc"
+#endif
 static int gadget_start(void) {
-    for (unsigned i = 0; i < FL_VTEST_SESSIONS; ++i)
-        atomic_store(&vtest_stream[i], zx_take_startup_handle(PA_HND(PA_USER0, FL_VTEST_SLOT + i)));
+    zx_handle_t bundle = zx_take_startup_handle(PA_HND(PA_USER0, FL_VTEST_SLOT));
+    if (bundle) {
+        zx_handle_t streams[FL_VTEST_SESSIONS];
+        uint32_t n = 0;
+        int rc = zx_channel_read(bundle, 0, NULL, streams, 0, FL_VTEST_SESSIONS, NULL, &n);
+        zx_handle_close(bundle);
+        if (rc) return rc;
+        for (unsigned i = 0; i < n; ++i)
+            atomic_store(&vtest_stream[i], streams[i]);
+    }
     if (atomic_load(&vtest_stream[0])) {
         static const char note[] = "FL_VTEST startup stream received\n";
         zx_debug_write(note, sizeof note - 1);

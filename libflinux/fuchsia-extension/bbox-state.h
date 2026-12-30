@@ -121,3 +121,23 @@ static inline int bbox_action_ctl(struct bbox_state *s, struct bbox_action *cmd,
         trace(s, (unsigned)(spare - s->timers), "start");
     return 0;
 }
+
+// Board timing policy, outside the action ioctl ABI. Private volumes perform
+// the entire package installation while these dependent init timers run.
+// Do not relax other services, arbitrary deadlines, repeated late requests
+// or the independent overall boot watchdog.
+static inline uint32_t bbox_install_timeout(const struct bbox_action *a, unsigned pid,
+                                             uint64_t age, uint32_t grace) {
+    if (pid != 1 || a->op != 0xbfac0000u || a->timeout != 300000 || age >= 60000 ||
+        !grace || grace > 180000) return a->timeout;
+    static const char *const dependent[] = {
+        "foundation wait bootevent.bms.main.bundles.ready",
+        "accountmgr wait bootevent.account.ready",
+        "foundation wait bootevent.wms.ready",
+        "foundation wait bootevent.lockscreen.ready",
+        "foundation wait bootevent.launcher.ready",
+    };
+    for (unsigned i = 0; i < sizeof dependent/sizeof *dependent; ++i)
+        if (!strncmp(a->name,dependent[i],sizeof a->name)) return a->timeout + grace;
+    return a->timeout;
+}

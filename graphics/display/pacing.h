@@ -82,6 +82,8 @@ enum {
     FB_VSYNC_ENABLE = 20, FB_VSYNC_NS = 24, FB_FRAME_COUNT = 32,
     FB_EDID_LENGTH = 36, FB_DIRECT = 40, FB_EDID_DATA = 64
 };
+// A completed copy can wake scanout without advancing the panel clock.
+#define FB_READY_SIGNAL ZX_USER_SIGNAL_5
 #define FB_VSYNC_SIGNAL ZX_USER_SIGNAL_6
 static inline int fb_vsync_enable(zx_handle_t fb, uint32_t enabled) {
     uint64_t size;

@@ -213,6 +213,7 @@ static int send_args(zx_handle_t ch, const zx_handle_t *hs, const unsigned *ids,
 #ifdef FL_IZ_LAUNCH
             ids[i] == PA_HND(PA_USER0, IZ_HUB_SLOT) ||
 #endif
+            ids[i] == PA_HND(PA_USER0, FL_VTEST_SLOT) ||
             ids[i] == PA_HND(PA_USER0, FL_VOLUME_CONTROL_SLOT) ||
             ids[i] == PA_HND(PA_USER0, 50) || ids[i] == PA_HND(PA_USER2, 5) || ids[i] == PA_HND(PA_USER2, 6) ||
             ids[i] == PA_HND(PA_USER0, 4) || ids[i] == PA_HND(PA_USER0, VI_STARTUP))
@@ -418,16 +419,35 @@ int main(void)
             ids[count++] = PA_HND(PA_USER0, 48 + i);
         }
     }
-    // Initial launch has no fork snapshot. Leave room for the pressure,
-    // affinity, scheduler and logging handles appended below.
+    // Pack the renderer sockets into one bootstrap channel. The process
+    // startup message already reserves the Zircon maximum of 64 handles.
+    zx_handle_t streams[FL_VTEST_SESSIONS];
+    unsigned nstreams = 0;
     for (unsigned i = 0; i < FL_VTEST_SESSIONS; ++i) {
-        zx_handle_t renderer = fl_gadget_endpoint(2 + i);
-        if (renderer) {
-            if (count >= 19)
-                return ZX_ERR_NO_RESOURCES;
-            hs[count] = renderer;
-            ids[count++] = PA_HND(PA_USER0, FL_VTEST_SLOT + i);
+        zx_handle_t renderer = fl_gadget_endpoint(fl_renderer_endpoint(i));
+        if (!renderer) break;
+        int status = zx_handle_duplicate(renderer, ZX_RIGHT_SAME_RIGHTS, &streams[nstreams]);
+        if (status) {
+            while (nstreams) zx_handle_close(streams[--nstreams]);
+            return status;
         }
+        ++nstreams;
+    }
+    if (nstreams) {
+        zx_handle_t tx, rx;
+        int status = zx_channel_create(0, &tx, &rx);
+        if (status) {
+            while (nstreams) zx_handle_close(streams[--nstreams]);
+            return status;
+        }
+        status = zx_channel_write(tx, 0, NULL, 0, streams, nstreams);
+        zx_handle_close(tx);
+        if (status) {
+            zx_handle_close(rx);
+            return status;
+        }
+        hs[count] = rx;
+        ids[count++] = PA_HND(PA_USER0, FL_VTEST_SLOT);
     }
     extern zx_handle_t fl_take_input(void);
     zx_handle_t input = fl_take_input();

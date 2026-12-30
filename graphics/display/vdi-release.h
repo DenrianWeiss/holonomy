@@ -200,3 +200,91 @@ static const char *vdi_release_stage(uintptr_t sp, uintptr_t fp, uintptr_t end, 
     }
     return "unknown";
 }
+
+#ifdef FL_CORE_IMAGES
+// Read-only, under the guest gate, on the submitter's synchronous ioctl.
+// Accept only the exact ARM64 image used to resolve these structure offsets.
+// Never log guest addresses, layer contents, handles or arbitrary strings.
+static uintptr_t vdi_policy_base(uintptr_t sp, uintptr_t fp, uintptr_t end, uintptr_t lr) {
+    static const uint8_t id[16] = {
+        0xe1,0x45,0xf0,0xd8,0x03,0xcb,0xe2,0x75,0xb8,0x47,0x74,0xf2,0x31,0x04,0xca,0x36
+    };
+    for (unsigned i = 0; i < 20; i++) {
+        uintptr_t off, lo, hi;
+        lr &= 0xffffffffffffUL;
+        const char *mod = lr ? trace_module(lr, &off, &lo, &hi) : NULL;
+        if (mod && !strcmp(mod, "libdisplay_composer_vdi_impl.z.so") &&
+            off >= 0x85bf4 && off < 0x1d99b0 && lr > off && !((lr - off) & 4095)) {
+            uint8_t build[sizeof id];
+            if (!vdi_field(lr - off, 0x30c, build, sizeof build) && !memcmp(id, build, sizeof id))
+                return lr - off;
+        }
+        uintptr_t next;
+        if (vdi_frame(sp, fp, end, &next, &lr))
+            break;
+        fp = next;
+    }
+    return 0;
+}
+static unsigned vdi_policy_sample(uintptr_t base, unsigned seq) {
+    // DisplayMgr::GetDisplay(0) at 0xe46b4 walks hash bucket zero.
+    uintptr_t buckets, before, node, entry[4], display = 0;
+    if (!base || vdi_field(base, 0x213808+16, &buckets, 8) ||
+        vdi_field(buckets, 0, &before, 8) || vdi_field(before, 0, &node, 8))
+        return 1;
+    for (unsigned i = 0; node && i < 8; i++) {
+        if (vdi_field(node, 0, entry, sizeof entry))
+            return 2;
+        if (!entry[1] && !entry[2]) {
+            display = entry[3];
+            break;
+        }
+        node = entry[0];
+    }
+    // HdmDisplay::ValidateDisplay 0xea320, HdmDisplayImpl 0xf7770.
+    uintptr_t impl, table, dmd, tree;
+    if (vdi_field(display, 0, &table, 8) || table != base + 0x1dc310 ||
+        vdi_field(display, 184, &impl, 8))
+        return 3;
+    if (vdi_field(impl, 0, &table, 8) || table != base + 0x1dc470 ||
+        vdi_field(impl, 168, &dmd, 8) || vdi_field(dmd, 136, &tree, 8) || tree != display + 8)
+        return 4;
+    // DoDmd 0x111568 records rule IDs by policy. ResetPolicyDumpInfoList
+    // clears the map at 0x1119d0 on the next validation.
+    uintptr_t count;
+    if (vdi_field(dmd, 160, &node, 8) || vdi_field(dmd, 168, &count, 8) || count > 16)
+        return 5;
+    vdi_trace_work_input(impl);
+    // GetPlatformAllowPolicy (0xb571c) stores one mask byte per display.
+    // ValidateDisplay (0xf7974) uses the low bit to select a frame slot.
+    uint8_t mask;
+    uint32_t product, slot, allowed, selected;
+    uintptr_t frame;
+    if (!vdi_field(base, 0x1ff540, &mask, 1) &&
+        !vdi_field(impl, 1092, &product, 4) && product <= 255 &&
+        !vdi_field(impl, 288, &slot, 4) &&
+        !vdi_field(impl, 208 + 16*(slot & 1), &frame, 8) &&
+        !vdi_field(frame, 216, &allowed, 4) &&
+        !vdi_field(impl, 304, &selected, 4) && selected <= 8)
+        LOG("FL_VDI_POLICY n=%u product=%x platform=%x frame=%x selected=%u\n",
+            seq, product, (unsigned)mask, allowed, selected);
+    for (unsigned i = 0; i < count; ++i) {
+        uintptr_t row[6];
+        if (vdi_field(node, 0, row, sizeof row) || row[1] != (uint32_t)row[2] ||
+            row[1] > UINT32_MAX || row[3] > row[4] || row[4] > row[5] ||
+            ((row[4]-row[3]) & 3) || row[4]-row[3] > 4096)
+            return 6;
+        unsigned n = (row[4]-row[3])/4;
+        uint32_t rules[4] = {0};
+        if (n && vdi_field(row[3], 0, rules, n > 4 ? sizeof rules : n*4))
+            return 7;
+        for (unsigned j = 0; j < 4; j++)
+            if (rules[j] > 4096)
+                return 8;
+        LOG("FL_VDI_RULE n=%u policy=%u count=%u ids=%u,%u,%u,%u\n",
+            seq, (unsigned)row[1], n, rules[0], rules[1], rules[2], rules[3]);
+        node = row[0];
+    }
+    return node ? 9 : 0;
+}
+#endif

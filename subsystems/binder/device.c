@@ -35,6 +35,7 @@ struct packet {
     zx_time_t sent_at;
     zx_time_t app_dispatch_at; // request marker or reply dispatch timestamp, not routing state
     unsigned sender, callback, owner, install_seq;
+    unsigned sender_generation; // Captured with the authenticated PID for delayed delivery.
     unsigned dispatch_tid; // diagnostic sender TID, never used for routing
     unsigned account_seq; // only a diagnostic ordinal, never used for routing
     struct route route;
@@ -51,6 +52,7 @@ _Static_assert(sizeof(struct packet) < 256 * 1024, "Binder wire packet too large
 #include "hap-trace.inc"
 #include "install-window.inc"
 #include "rs-trace.inc"
+#include "rs-sender.inc"
 #include "player-trace.inc"
 #include "settings-trace.inc"
 static _Thread_local struct settings_sample settings_pending[ROUTE_DEPTH + 1];
@@ -123,6 +125,22 @@ static void report_receipt(const struct received *r, int copyout) {
 static void rs_commit_trace(const struct packet *p, unsigned pid, int sending, const char *phase, int rc, unsigned reason) {
     if (!p->tx.target || (!sending && !rs_render_target(guest_domain())))
         return;
+    unsigned app = sending ? 0 :
+        !strncmp(p->domain, "u:r:hishell_hap:s0", sizeof p->domain) ? 2 :
+        !strncmp(p->domain, "u:r:hoskey_hap:s0", sizeof p->domain) ? 3 : 0;
+    // RSClientToRenderConnectionProxy::RegisterBufferAvailableListener (ROM 0x90fe38).
+    if (!sending && p->tx.code == 18 && !(p->tx.flags & 8) && p->tx.offset_size == 8 &&
+        p->tx.size <= sizeof p->body && payload(&p->tx) <= sizeof p->body) {
+        uint64_t offset;
+        memcpy(&offset, p->body + ((p->tx.size + 7) & ~7UL), 8);
+        unsigned render = 0;
+        uint64_t id = rs_listener_shape(p->body, p->tx.size, offset, &render);
+        static _Atomic unsigned listeners;
+        if (id && atomic_fetch_add_explicit(&listeners, 1, memory_order_relaxed) < 512)
+            TRACE("FL_RS_LISTENER_SHAPE pid=%u from=%u code=%u node=%llu render=%u rc=%d ms=%ld\n",
+                  pid, p->tx.pid, p->tx.code, (unsigned long long)id, render, rc,
+                  (long)(zx_clock_get_monotonic() / 1000000));
+    }
     const char *wire = rs_commit_request(p->tx.code, p->tx.flags, p->body, p->tx.size);
     if (!wire) {
         // Keep unknown code-zero traffic separate from verified transactions.
@@ -150,10 +168,13 @@ static void rs_commit_trace(const struct packet *p, unsigned pid, int sending, c
     // Decode only the display domains and successful receipt of inline wire
     // commands. Report selected IDs and types without exporting parcel data.
     if (sending || rc || strcmp(wire, "inline") ||
-        (!scene && strncmp(p->domain, "u:r:hwstartupguide_hap:s0", sizeof p->domain)))
+        (!scene && !app && strncmp(p->domain, "u:r:hwstartupguide_hap:s0", sizeof p->domain)))
         return;
-    static _Atomic unsigned guide_inline;
-    unsigned scan = scene ? n : atomic_fetch_add_explicit(&guide_inline, 1, memory_order_relaxed) + 1;
+    if (scene && n <= 16384)
+        TRACE("FL_SCENE_TX us=%ld bytes=%lu\n", (long)(zx_clock_get_monotonic() / 1000), p->tx.size);
+    unsigned group = app ? app : scene;
+    static _Atomic unsigned guide_inline[4];
+    unsigned scan = scene ? n : atomic_fetch_add_explicit(&guide_inline[group], 1, memory_order_relaxed) + 1;
     if (!scene && scan > 128 && !rs_trace_sample(scan))
         return;
     const struct rs_command_scan commands = rs_scan_inline_commands(p->body, p->tx.size);
@@ -162,23 +183,34 @@ static void rs_commit_trace(const struct packet *p, unsigned pid, int sending, c
               pid, p->tx.pid, n, scan, commands.checked, commands.count, commands.hits,
               commands.stop_stage, commands.stop_type, commands.stop_sub, commands.first_type, commands.first_sub,
               commands.stop_modifier, commands.stop_property);
+    if (app && scan <= 128 && (commands.geometries || commands.ranges || commands.count > 100)) {
+        TRACE("FL_RS_LAYOUT from=%u scan=%u checked=%u count=%u offset=%u bytes=%lu vectors=%u ranges=%u ms=%ld\n",
+              p->tx.pid, scan, commands.checked, commands.count, commands.consumed, p->tx.size,
+              commands.vector_updates, commands.ranges, (long)(zx_clock_get_monotonic() / 1000000));
+        for (unsigned i = 0; i < commands.geometries; ++i) {
+            const struct rs_geometry *g = &commands.geometry[i];
+            TRACE("FL_RS_SIZE from=%u scan=%u index=%u node=%llu kind=%u key=%u property=%llu w=%x h=%x\n",
+                  p->tx.pid, scan, g->index, (unsigned long long)g->node, g->kind, g->key,
+                  (unsigned long long)g->property, g->width, g->height);
+        }
+    }
     static const char *const actions[] = {
         "destroy", "add-child", "remove-child", "remove-tree",
         "recording", "canvas-reset", "animation-finish", "animation-cancel",
         "surface-create", "buffer-notify", "clear-children",
-        "root-create", "root-attach", "ui-lifecycle", "node-name", "background",
+        "root-create", "root-attach", "ui-lifecycle", "node-name", "background", "root-enable",
     };
-    static _Atomic unsigned observed[2][RS_COMMAND_ACTIONS];
+    static _Atomic unsigned observed[4][RS_COMMAND_ACTIONS];
     for (unsigned i = 0; i < commands.hits; ++i) {
         const struct rs_command_hit *hit = &commands.hit[i];
-        unsigned seen = atomic_fetch_add_explicit(&observed[scene][hit->action], 1,
+        unsigned seen = atomic_fetch_add_explicit(&observed[group][hit->action], 1,
                                                   memory_order_relaxed) + 1;
-        static _Atomic uint64_t recorded[2][64];
+        static _Atomic uint64_t recorded[4][64];
         int new_recording = 0;
         if (hit->action == RS_COMMAND_RECORDING) {
             for (unsigned j = 0; j < 64; ++j) {
                 uint64_t previous = 0;
-                if (atomic_compare_exchange_strong_explicit(&recorded[scene][j], &previous,
+                if (atomic_compare_exchange_strong_explicit(&recorded[group][j], &previous,
                         hit->node, memory_order_relaxed, memory_order_relaxed)) {
                     new_recording = 1;
                     break;
@@ -187,7 +219,7 @@ static void rs_commit_trace(const struct packet *p, unsigned pid, int sending, c
                     break;
             }
         }
-        if (new_recording || (rs_lifecycle_action(hit->action) && rs_lifecycle_once(hit->action, hit->node)) || (seen <= 96 && hit->action != RS_COMMAND_RECORDING) || rs_trace_sample(seen)) {
+        if ((app && hit->action != RS_COMMAND_RECORDING && scan <= 128) || new_recording || (rs_lifecycle_action(hit->action) && rs_lifecycle_once(hit->action, hit->node)) || (seen <= 96 && hit->action != RS_COMMAND_RECORDING) || rs_trace_sample(seen)) {
             TRACE("FL_RS_CMD pid=%u from=%u n=%u index=%u op=%s node=%llu detail=%llu ms=%ld type=%u sub=%u\n",
                   pid, p->tx.pid, n, hit->index, actions[hit->action],
                   (unsigned long long)hit->node, (unsigned long long)hit->detail,
@@ -338,6 +370,31 @@ static void desktop_ams_call(const struct packet *p, int delivered, unsigned pid
         TRACE("FL_ABILITY_SCHEDULE pid=%u from=%u code=%u delivery=%d sent_ms=%llu ms=%llu\n",
               pid, p->tx.pid, p->tx.code, delivered, (unsigned long long)(p->sent_at / 1000000),
               (unsigned long long)(zx_clock_get_monotonic() / 1000000));
+    // HiShell teardown can precede CleanAbility. Sample lifecycle codes
+    // only; do not log Want, PacMap, object identifiers or user data.
+    static const char ams[] = "ohos.aafwk.AbilityManager";
+    static unsigned shell_calls, frame_calls;
+    int shell = !strncmp(p->domain, "u:r:hishell_hap:s0", sizeof p->domain);
+    if (!(p->tx.flags & 8) && ((shell && shell_calls < 128) || (code == 2506 && frame_calls < 128)) &&
+        p->tx.size <= sizeof p->body && desktop_interface(p->body, p->tx.size, ams, sizeof ams)) {
+        if (shell)
+            ++shell_calls;
+        else
+            ++frame_calls;
+        int state = -1;
+        if (code == 3 && p->tx.offset_size == 8 && payload(&p->tx) <= sizeof p->body) {
+            uint64_t off;
+            memcpy(&off, p->body + ((p->tx.size + 7) & ~7UL), 8);
+            if (off == ((12 + 2 * sizeof ams + 3) & ~3UL) &&
+                off + sizeof(struct flat) + sizeof state <= p->tx.size)
+                memcpy(&state, p->body + off + sizeof(struct flat), sizeof state);
+            if ((unsigned)state > 12)
+                state = -1;
+        }
+        TRACE("FL_SHELL_AMS pid=%u tid=%u code=%u state=%d rc=%d sent_ms=%llu ms=%llu\n",
+              p->tx.pid, p->dispatch_tid, code, state, delivered, (unsigned long long)(p->sent_at/1000000),
+              (unsigned long long)(zx_clock_get_monotonic()/1000000));
+    }
     int api = desktop_ams_request(p->tx.code, p->body, p->tx.size, p->tx.flags);
     if (!api ||
         strcmp(guest_domain(), "u:r:foundation:s0"))
@@ -482,6 +539,7 @@ static int display_host(const char *domain) {
 #include "display-smq.inc"
 #include "../display/ramfb.h"
 #include "../display/smq-scanout.h"
+#include "plane-cache.inc"
 // Track the initial RenderService submission on its own thread. The first
 // setter can fail locally before any DoCmdRequest reaches the Binder driver.
 static unsigned display_owner, display_samples;
@@ -512,6 +570,7 @@ static void display_queue_trace(struct packet *p, const struct received *r, unsi
         return;
     if (code == 0x34) {
         display_cpu_clear();
+        plane_reset();
         if (queue)
             zx_handle_close(queue);
         queue = 0;
@@ -537,6 +596,7 @@ static void display_queue_trace(struct packet *p, const struct received *r, unsi
     }
     if (peer != p->tx.pid || peer_owner != p->owner) {
         display_cpu_clear();
+        plane_reset();
         return;
     }
     ++samples;
@@ -562,8 +622,12 @@ static void display_queue_trace(struct packet *p, const struct received *r, unsi
     } else {
         have_write = 0;
     }
+    if (!reply_side && !rc) plane_stage(&b,r);
     if (!reply_side && !(p->tx.flags & 1))
         display_cpu_stage(&b, r, fl_signal_reader(), depth + !!p->callback);
+    for (unsigned j = 0; !rc && (trace || samples <= 4096) && j < b.choices; ++j)
+        TRACE("FL_SMQ_CHOICE reply=%u n=%u layer=%u type=%u\n",
+              reply_side, samples, b.choice[j].layer, b.choice[j].type);
     if (!trace)
         return;
     TRACE("FL_SMQ reply=%u n=%u rc=%d words=%u sections=%u first=%u last=%u mask=%x parcel_valid=%d parcel=%d fds=%u\n",
@@ -602,10 +666,22 @@ static long deliver(struct packet *p, unsigned cmd, uint64_t *io, struct receive
     if (!buffer || io[3] < 68)
         return -22;
     struct tx tx = p->tx;
-    prepare_sender(&r->sender, &tx, p->identity, cmd);
     unsigned pid, uid, gid;
     guest_ids(&pid, &uid, &gid);
     unsigned owner = fl_session_binder_owner();
+    // Commercial RS validates command node owners against GetCallingPid,
+    // not the separate GetCallingRealPid. Keep Linux semantics everywhere
+    // else. The PID comes from stamp_sender, never from the RS parcel.
+    int retain = 0;
+    if (cmd == 0x80407202U && (tx.flags & 1) && tx.target && rs_pid_code(tx.code) &&
+        tx.size <= sizeof p->body && payload(&tx) <= sizeof p->body && rs_render_target(guest_domain())) {
+        uint64_t offset = 0;
+        if (tx.code == 37 && tx.offset_size == 8)
+            memcpy(&offset, p->body + ((tx.size + 7) & ~7UL), 8);
+        retain = rs_pid_request(tx.code, tx.flags, p->body, tx.size, tx.offset_size, offset) &&
+                 live_async_sender(owner, tx.pid, p->sender_generation);
+    }
+    prepare_sender(&r->sender, &tx, p->identity, cmd, retain);
     struct fd_list list __attribute__((cleanup(release_fd_list))) = {0};
     int rc = translate(p, owner, 0, &list, &r->lease);
     if (rc)
@@ -1215,6 +1291,8 @@ static long exchange(uint64_t *io, struct received *r) {
             }
             snprintf(p->domain, sizeof p->domain, "%s", guest_domain());
             stamp_sender(&p->tx, &p->identity);
+            p->sender_generation = (p->tx.flags & 1) && rs_pid_code(p->tx.code) ?
+                                    async_sender_generation(p->tx.pid) : 0;
             if (cmd == 0x40406301) {
                 p->account_seq = account_spans[depth];
             } else if (!(p->tx.flags & 1) && !strcmp(p->domain, "u:r:accountmgr:s0")) {
@@ -1574,6 +1652,15 @@ static long exchange(uint64_t *io, struct received *r) {
     }
     player_trace(p, r, pid, p->tx.code, 0, delivered);
     rs_commit_trace(p, pid, 0, "dispatch", delivered, 0);
+    if (!delivered && (p->tx.flags & 1) && !p->tx.code && rs_render_target(guest_domain()) &&
+        !strncmp(p->domain, "u:r:hishell_hap:s0", sizeof p->domain)) {
+        static _Atomic unsigned rs_pid_samples;
+        if (atomic_fetch_add_explicit(&rs_pid_samples, 1, memory_order_relaxed) < 128)
+            TRACE("FL_RS_SENDER pid=%u from=%u delivered_pid=%llu bytes=%lu abi40=%u ms=%ld\n",
+                  pid, p->tx.pid, (unsigned long long)r->sender.value.pid, p->tx.size,
+                  atomic_load_explicit(&sender_info_owner, memory_order_relaxed) == owner,
+                  (long)(zx_clock_get_monotonic() / 1000000));
+    }
     if (display_host(guest_domain()) && display_calls[renderer]++ < 40)
         TRACE("FL_DISPLAY_CALL pid=%u from=%u code=%x bytes=%lu offsets=%lu tid=%u delivery=%d sent_ms=%ld rx_ms=%ld\n",
               pid, p->tx.pid, p->tx.code, p->tx.size, p->tx.offset_size, fl_signal_reader(), delivered,
@@ -1657,8 +1744,13 @@ long binder_ioctl(unsigned long req, uintptr_t arg) {
     }
     uint64_t fields[5];
     size_t bytes = sender_ioctl(req, fields);
-    if (bytes)
-        return __arch_copy_to_user((void *)arg, fields, bytes) ? -14 : 0;
+    if (bytes) {
+        if (__arch_copy_to_user((void *)arg, fields, bytes))
+            return -14;
+        if (req == 0xc0286220UL && rs_render_target(guest_domain()))
+            sender_info_received(req, fl_session_binder_owner());
+        return 0;
+    }
     if (req == 0xc0046209UL) {
         const int protocol = 8;
         return __arch_copy_to_user((void *)arg, &protocol, 4) ? -14 : 0;

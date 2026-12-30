@@ -25,11 +25,11 @@ static void frame_baseline(struct frame_reference *ref, uintptr_t ld) {
         ref->valid = frame_read(ld + 0x21b610, &ref->first, sizeof ref->first) && ref->first;
 }
 struct frame_result {
-    int global_unchanged, binding, frame_global, frame_reg;
+    int global_unchanged, binding, frame_global, frame_reg, frame_zero;
 };
 static struct frame_result frame_compare(const struct frame_reference *ref, uintptr_t ld,
                                          uintptr_t lr, uintptr_t fp, uintptr_t sp, uint64_t saved) {
-    struct frame_result r = {-1,-1,-1,-1};
+    struct frame_result r = {-1,-1,-1,-1,-1};
     uint64_t current, slot, target;
     static const unsigned char id[16] = {
         0x3d,0xcc,0xf7,0x6d,0xdb,0xa7,0xc0,0xa0,0xfb,0xd7,0x48,0x3f,0x0d,0x99,0x88,0x1e
@@ -39,10 +39,11 @@ static struct frame_result frame_compare(const struct frame_reference *ref, uint
         return r;
     if (ref->valid)
         r.global_unchanged = current == ref->first;
-    if (sp && !(sp & 15) && fp > sp && fp - sp <= 256 &&
+    if (sp && !(sp & 15) && !(fp & 15) && fp > sp && fp - sp <= 256 &&
         frame_read(fp - 8, &slot, sizeof slot)) {
         r.frame_global = slot == current;
         r.frame_reg = slot == saved;
+        r.frame_zero = slot == 0;
     }
     // Match the ROM before inspecting a specific call site's GOT slot.
     static const unsigned char extension_id[16] = {
@@ -57,6 +58,9 @@ static struct frame_result frame_compare(const struct frame_reference *ref, uint
     static const unsigned char cellular_id[16] = {
         0x55,0x8e,0xd8,0x60,0x9b,0xc0,0x5c,0x09,0xfe,0xde,0x61,0xb1,0x8a,0xc4,0xba,0xb4
     };
+    static const unsigned char vsync_id[16] = {
+        0x2a,0x31,0x08,0x37,0xdd,0xff,0xd5,0x7a,0xb5,0xbd,0xba,0xfe,0x58,0xe9,0xfa,0x1f
+    };
     struct binding_site {
         uintptr_t ret, got, note;
         const unsigned char *build;
@@ -68,6 +72,7 @@ static struct frame_result frame_compare(const struct frame_reference *ref, uint
         {0x4a9c, 0x9710, 0x2d4, component_id},    // ComponentSchedPlugin::DispatchResource
         {0xbf2ec, 0xdc650, 0x364, samgr_id},      // CommonEvent Want param helper
         {0x82b38, 0x128d40, 0x2d4, cellular_id},  // CellularCallStub::InitDtmfFuncMap helper
+        {0x383ec, 0x49738, 0x30c, vsync_id},     // VSyncSampler::GetInstance
     };
     const struct binding_site *site = NULL;
     for (size_t i = 0; i < sizeof sites / sizeof *sites; ++i) {

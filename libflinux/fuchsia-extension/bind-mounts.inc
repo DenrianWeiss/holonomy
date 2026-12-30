@@ -156,7 +156,7 @@ extern struct task_table *tasks;
 extern int fl_board_hm_resolve(char *, unsigned);
 #endif
 static int hm_resolve(char *path) {
-    if (!tasks || (strncmp(path, "/mnt/hmdfs/", 11) && strncmp(path, "/mnt/share/", 11) &&
+    if (!tasks || (strncmp(path, "/mnt/user/", 10) && strncmp(path, "/mnt/hmdfs/", 11) && strncmp(path, "/mnt/share/", 11) &&
                    strncmp(path, "/storage/media/", 15) && strncmp(path, "/storage/cloud/", 15)))
         return 0;
 #ifdef FL_BOARD_HMDFS
@@ -577,6 +577,34 @@ static int sb_ws_ensure_dir(const char *dirpath) {
 }
 
 #include "hmdfs-guest.inc"
+
+#ifndef FL_BOARD_HMDFS
+static int home_mount(const char *target, const uint64_t *x) {
+    unsigned user;
+    int kind = home_target(target, &user);
+    if (kind < 0 || kind >= HOME_MANAGER) return -ENOSYS;
+    int rc = hm_authorize();
+    if (rc) return rc;
+    if (x[3] != 4) return -EINVAL;
+    char source[512], dest[512], options[512];
+    if ((rc = pathname(source,x[0])) || (rc = getpath(options,x[4])) ||
+        (rc = home_check(user,kind,source,options))) return rc;
+    strcpy(dest,target);
+    unsigned parent;
+    struct guest_bind *at;
+    if ((rc = mount_key(dest,&parent,&at))) return rc;
+    if (at && !strcmp(at->target,dest)) return -EBUSY;
+    if ((rc = hm_resolve(source))) return rc;
+    if (!mount_source(source,1)) return -ENOENT;
+    if ((rc = bind_destination(dest,parent))) return rc;
+    rc = attach_typed_mount(source,dest,GM_SHAREFS,4);
+    if (!rc) {
+        fs_view->mounts[fs_view->mount_count-1].parent = parent;
+        home_publish(&tasks->hm,user,kind,1);
+    }
+    return rc;
+}
+#endif
 
 // Resolve namespace path components with Linux bind LOOKUP_FOLLOW semantics:
 // follows both volatile workspace links and ROM links at every position selected
@@ -1350,10 +1378,28 @@ static long change_mount(long nr, uint64_t *x, char *target) {
         rc = hm_bind(source, target, flags);
         if (rc != -ENOSYS)
             return rc;
+#ifndef FL_BOARD_HMDFS
+        unsigned user;
+        int home = home_target(target, &user);
+        if (home >= HOME_MANAGER && flags == 0x5000 && !hm_authorize() &&
+            !home_check(user, home, source, NULL)) {
+            // The docs root and its source can both be shared. Publish this
+            // peer at the canonical path, then mirror it to other namespaces
+            // via home_translate. A group inside another group is not a
+            // valid key for the flat per-process mount table.
+            rc = bind_tree(source, target, 0, 1, 0);
+            if (!rc) home_publish(&tasks->hm,user,home,1);
+            return rc;
+        }
+#endif
         return mount_bind_general(source, target, flags & ~(32UL | 32768UL));
     }
     unsigned parent;
     struct guest_bind *at;
+#ifndef FL_BOARD_HMDFS
+    unsigned user;
+    int home = nr == FL_umount2 ? home_target(target, &user) : -1;
+#endif
     if ((rc = mount_key(target, &parent, &at)))
         return rc;
     if (at && strcmp(target, at->target))
@@ -1365,6 +1411,10 @@ static long change_mount(long nr, uint64_t *x, char *target) {
         if (at)
             strcpy(unmounted, at->target);
         rc = detach_mount(at, x[1]);
+#ifndef FL_BOARD_HMDFS
+        if (!rc && home >= 0 && !hm_authorize())
+            home_publish(&tasks->hm,user,home,0);
+#endif
         if (!rc && kind == GM_CGROUP && unmounted[0]) {
             int still = 0;
             for (unsigned i = 0; i < fs_view->mount_count; ++i)

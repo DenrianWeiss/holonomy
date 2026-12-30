@@ -944,13 +944,9 @@ static const char *spawn_target(const char *bytes, size_t size, const char **use
 enum { SB_FK_DIR = 1, SB_FK_WSFILE = 2, SB_FK_ROMFILE = 3, SB_FK_DEV = 4, SB_FK_FIFO = 5 };
 #ifdef SB_HAS_FIFO
 int fl_fifo_is_node(const struct file *);
-int fl_fifo_fork_restore_one(unsigned, unsigned, unsigned, unsigned, const char *);
+static int fifo_fork_pin(unsigned fd);
 #else
 static int fl_fifo_is_node(const struct file *f) { (void)f; return 0; }
-static int fl_fifo_fork_restore_one(unsigned a, unsigned b, unsigned c, unsigned d, const char *e) {
-    (void)a; (void)b; (void)c; (void)d; (void)e;
-    return -1;
-}
 #endif
 #define SB_FORK_FD_MAGIC 0x53424644u
 struct sb_fork_fd_rec {
@@ -961,6 +957,9 @@ struct sb_fork_fd_rec {
     char owner[128];
 };
 
+#ifdef SB_HAS_FIFO
+static int fifo_fork_take(const struct sb_fork_fd_rec *rec, zx_handle_t vmo);
+#endif
 static void sb_fd_skip_sample(unsigned fd, unsigned type, const char *path) {
     static unsigned samples;
     unsigned n = ++samples;
@@ -1001,14 +1000,22 @@ int sb_snapshot_extra_fds(zx_handle_t channel, unsigned *count) {
         }
         else if (type == 1 && fl_fifo_is_node(f))
             kind = SB_FK_FIFO;
-        if (!kind || !f->path || f->path[0] != '/' || strlen(f->path) >= 512) {
+        if (!kind || !f->path || (f->path[0] != '/' && !(kind == SB_FK_FIFO && !*f->path)) || strlen(f->path) >= 512) {
             sb_fd_skip_sample(fd, type, f->path);
             continue;
         }
         unsigned lead = description(fd);
         if (lead >= (unsigned)MAXFD || lead > (unsigned)fd || handles[lead].file != f)
             lead = fd;
-        struct sb_fork_fd_rec rec;
+        if (kind == SB_FK_FIFO && lead == (unsigned)fd && owner[fd]) {
+            // dup2 may put an alias before the original description.
+            for (int i = 0; i < fd; ++i)
+                if (handles[i].file == f && description(i) == description(fd)) {
+                    lead = i;
+                    break;
+                }
+        }
+        struct sb_fork_fd_rec rec = {0};
         memset(&rec, 0, sizeof rec);
         rec.magic = SB_FORK_FD_MAGIC;
         rec.fd = (unsigned)fd;
@@ -1032,6 +1039,16 @@ int sb_snapshot_extra_fds(zx_handle_t channel, unsigned *count) {
 
         zx_handle_t parts[1] = {0};
         uint32_t np = 0;
+#ifdef SB_HAS_FIFO
+        if (kind == SB_FK_FIFO && lead == (unsigned)fd) {
+            if (pi < 0 || !params[pi].vmo) return -EBADF;
+            int err = fifo_fork_pin(fd);
+            if (err) return err;
+            if (zx_handle_duplicate(params[pi].vmo, ZX_RIGHT_SAME_RIGHTS, &parts[0]))
+                return -ENOMEM;
+            np = 1;
+        }
+#endif
         if (kind == SB_FK_WSFILE && lead == (unsigned)fd) {
             zx_handle_t vmo = backing(f);
             if (!vmo || zx_handle_duplicate(vmo, ZX_RIGHT_SAME_RIGHTS, &parts[0])) {
@@ -1066,16 +1083,16 @@ int sb_inherit_extra_fds(zx_handle_t channel, unsigned count) {
     if (count > MAXFD)
         return -22;
     while (count--) {
-        struct sb_fork_fd_rec rec;
+        struct sb_fork_fd_rec rec = {0};
         zx_handle_t parts[2] = {0, 0};
         uint32_t n = 0, bytes = 0;
         int rc = zx_channel_read(channel, 0, &rec, parts, sizeof rec, 2, &bytes, &n);
         if (rc)
             return rc;
-        uint32_t want_np = rec.kind == SB_FK_WSFILE && rec.leader == rec.fd ? 1u : 0u;
+        uint32_t want_np = (rec.kind == SB_FK_WSFILE || rec.kind == SB_FK_FIFO) && rec.leader == rec.fd ? 1u : 0u;
         if (n > 2 || bytes != sizeof rec || rec.magic != SB_FORK_FD_MAGIC ||
             rec.fd >= MAXFD || rec.leader > rec.fd || rec.leader >= MAXFD ||
-            handles[rec.fd].file || rec.path[511] || rec.path[0] != '/' ||
+            handles[rec.fd].file || rec.path[511] || (rec.path[0] != '/' && !(rec.kind == SB_FK_FIFO && !rec.path[0])) ||
             !memchr(rec.path, 0, sizeof rec.path) || !memchr(rec.owner, 0, sizeof rec.owner) ||
             (rec.kind != SB_FK_DIR && rec.kind != SB_FK_WSFILE && rec.kind != SB_FK_ROMFILE &&
              rec.kind != SB_FK_DEV && rec.kind != SB_FK_FIFO) ||
@@ -1085,10 +1102,13 @@ int sb_inherit_extra_fds(zx_handle_t channel, unsigned count) {
             return -22;
         }
         if (rec.kind == SB_FK_FIFO) {
-            if (fl_fifo_fork_restore_one(rec.fd, rec.leader, rec.flags, rec.cloexec, rec.path))
-                sb_extra_fd_trace_miss(rec.kind, rec.fd, rec.path);
-            if (parts[0])
-                zx_handle_close(parts[0]);
+#ifdef SB_HAS_FIFO
+            int err = fifo_fork_take(&rec, parts[0]);
+            if (err) return err;
+#else
+            if (n) zx_handle_close_many(parts, n);
+            return -22;
+#endif
             continue;
         }
         const struct file *node = NULL;

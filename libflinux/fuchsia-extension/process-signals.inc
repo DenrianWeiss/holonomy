@@ -15,18 +15,20 @@ static struct {
 } shared_signals;
 
 static int default_termination(unsigned sig) {
-    return pid > 1 && (sig == 9 || ((sig == 14 || sig == 15 || sig == 26 || sig == 27) &&
+    return pid > 1 && (sig == 9 || ((sig == 13 || sig == 14 || sig == 15 || sig == 26 || sig == 27) &&
                                      !dispositions[sig - 1].handler));
 }
 
 static void robust_shutdown_locked(void);
 void pty_close_all(void);
+void fifo_close_all(void);
 static void exit_guest_locked(unsigned sig, long code) {
     sig = signal_commit_exit(sig);
     if (sig)
         fl_bbox_exit(sig);
     robust_shutdown_locked();
     finish_usage();
+    fifo_close_all();
     pty_close_all();
     task_zombie();
     if (sig)
@@ -106,8 +108,8 @@ static int receive_signal(const struct process_signal *msg, unsigned *fatal, con
         static _Atomic unsigned n;
         unsigned c = atomic_fetch_add(&n, 1) + 1;
         if (c <= 64 || !(c & (c - 1)))
-            LOG("FL_SIGDELIV pid=%u sig=%u source=%s\n", (unsigned)pid, sig,
-                source ? source : "?");
+            LOG("FL_SIGDELIV pid=%u sig=%u source=%s sender=%u\n", (unsigned)pid, sig,
+                source ? source : "?", (unsigned)msg->sender);
     }
     if (waiter < 0 && dispositions[sig - 1].handler > 1)
         for (unsigned i = 1; i < FL_THREAD_SLOTS; i++)
@@ -308,13 +310,16 @@ static int remote_signal(zx_handle_t endpoint, struct process_signal *msg, zx_ti
 static int route_signal_info(enum fl_signal_op op, int target, int sig, int code, uint64_t address) {
     if (target <= 0)
         return -22;
-    // A driver callback may already hold the guest gate. Never block on
-    // that same gate or claim that a signal was delivered under contention.
-    if (code) {
-        if (!gate_trylock())
-            return -11;
-    } else {
-        GATE_LOCK();
+    // TTY callbacks can enter synchronously from an ioctl under the
+    // guest gate. Preserve the caller's critical section in that case.
+    // Other callers may drop their own acquisition for bounded RPCs.
+    int borrowed = gate_owned_here;
+    if (!borrowed) {
+        if (code) {
+            if (!gate_trylock()) return -11;
+        } else {
+            GATE_LOCK();
+        }
     }
     struct process_signal msg = {.op = op, .target = target, .sig = sig, .sender = pid,
                                  .uid = cred.ruid, .euid = cred.uid, .session = session_id,
@@ -330,22 +335,20 @@ static int route_signal_info(enum fl_signal_op op, int target, int sig, int code
         zx_handle_t copy = 0;
         if (signal_clients[target] &&
             !zx_handle_duplicate(signal_clients[target], ZX_RIGHT_SAME_RIGHTS, &copy)) {
-            GATE_UNLOCK();
+            if (!borrowed) GATE_UNLOCK();
             result = remote_signal(copy, &msg, deadline);
             zx_handle_close(copy);
-            GATE_LOCK();
+            if (!borrowed) GATE_LOCK();
         } else {
             // Non-duplicable handle fallback: keep the legacy gated call.
             result = remote_signal(signal_clients[target], &msg, deadline);
         }
     } else if (target < FL_PID_LIMIT && op == FL_SIGNAL_GROUP) {
-        GATE_UNLOCK();
         int cursor = 2;
         for (;;) {
             zx_handle_t copies[32];
             unsigned count = 0;
             int next = FL_PID_LIMIT, stop = 0;
-            GATE_LOCK();
             for (int i = next_child(cursor); i < FL_PID_LIMIT; i = next_child(i + 1)) {
                 if (count == 32) {
                     next = i;
@@ -369,7 +372,7 @@ static int route_signal_info(enum fl_signal_op op, int target, int sig, int code
                     copies[count++] = copy;
                 }
             }
-            GATE_UNLOCK();
+            if (!borrowed) GATE_UNLOCK();
             for (unsigned j = 0; j < count; ++j) {
                 int rc = 0;
                 if (!stop) {
@@ -381,17 +384,17 @@ static int route_signal_info(enum fl_signal_op op, int target, int sig, int code
                 }
                 zx_handle_close(copies[j]);
             }
+            if (!borrowed) GATE_LOCK();
             if (stop || next == FL_PID_LIMIT || zx_clock_get_monotonic() >= deadline)
                 break;
             cursor = next;
         }
-        if (fatal)
-            terminate_guest(fatal);
-        return result;
     }
-    GATE_UNLOCK();
-    if (fatal)
-        terminate_guest(fatal);
+    if (!borrowed) GATE_UNLOCK();
+    if (fatal) {
+        if (borrowed) terminate_guest_locked(fatal);
+        else terminate_guest(fatal);
+    }
     return result;
 }
 

@@ -1,0 +1,80 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -167,7 +167,7 @@
+    uint32_t previous_size;
+    struct {
+       uint8_t *pixels, *packet;
+-      bool target_cache;
++      bool target_cache, blocks;
+       uint32_t target, clock, tag, key[3], age[3], length[3];
+       uint8_t *saved[3];
+       uint32_t size, count;
+@@ -813,8 +813,13 @@
+    /* Optional capability after the NUL-terminated legacy client name. */
+    static const char history_name[] = "fl-rs-sparse-v0\0targets1";
+    const char *history = getenv("FL_VTEST_HISTORY");
+-   ctx->readback.target_cache = ctx->sparse && length == sizeof(history_name) &&
+-      !memcmp(vtestname, history_name, sizeof(history_name)) &&
++   static const char blocks_name[] = "fl-rs-sparse-v0\0targets1\0blocks1";
++   bool blocks = length == sizeof(blocks_name) &&
++      !memcmp(vtestname, blocks_name, sizeof(blocks_name));
++   const char *opt = getenv("FL_VTEST_BLOCKS");
++   ctx->readback.blocks = ctx->sparse && blocks && (!opt || strcmp(opt,"0"));
++   ctx->readback.target_cache = ctx->sparse && (blocks ||
++      (length == sizeof(history_name) && !memcmp(vtestname, history_name, sizeof(history_name)))) &&
+       (!history || strcmp(history, "0"));
+    if (ctx->readback.target_cache)
+       fprintf(stderr, "FL_TARGET_HISTORY slots=4\n");
+@@ -1720,6 +1725,9 @@
+    ctx->previous_size = length;
+ }
+ 
++#define FL_BLOCK_ENCODER
++#include "oh_vtest_blocks.h"
++
+ static int vtest_zlib_get(struct vtest_context *ctx, void *data, uint32_t size)
+ {
+    uint8_t raw[4] = {0};
+@@ -1744,11 +1752,19 @@
+          raw[3] = 0x80 | (tag >> 24);
+          return vtest_block_write(ctx->out_fd, raw, 4);
+       }
+-      for (uint32_t i = 0; i < size; ++i)
+-         ctx->previous[i] ^= ((uint8_t *)data)[i];
+-      n = LZ4_compress_default((char *)ctx->previous, (char *)packet + 4, size, size);
++      unsigned packed = cached && ctx->readback.blocks ?
++         fl_pack_blocks(ctx->previous, data, size) : 0;
++      if (!packed) {
++         for (uint32_t i = 0; i < size; ++i)
++            ctx->previous[i] ^= ((uint8_t *)data)[i];
++      }
++      n = LZ4_compress_default((char *)ctx->previous, (char *)packet + 4,
++                               packed ? packed : size, size);
+       compressed = n > 0;
+-      flag = 0x80000000u;
++      flag = 0x80000000u | (packed ? FL_BLOCK_TAG : 0);
++      if (packed && ctx->readback.count < 2048)
++         fprintf(stderr, "FL_IO_BLOCKS n=%u packed=%u candidate=%lu\n",
++                 ctx->readback.count + 1, packed, (unsigned long)n);
+       if (!compressed || n > size / 8) {
+          int full = LZ4_compress_default(data, (char *)ctx->previous, size,
+                                          compressed ? (int)n : (int)size);
+@@ -1856,8 +1872,6 @@
+          if (!ctx->readback.pixels)
+             ctx->readback.pixels = malloc(data_size);
+          data_iov.iov_base = ctx->readback.pixels;
+-         if (data_iov.iov_base)
+-            memset(data_iov.iov_base, 0, data_size);
+       } else {
+          data_iov.iov_base = encode ? calloc(1, data_size) : malloc(data_size);
+       }
+@@ -1877,6 +1891,9 @@
+                                data_size ? data_iov.iov_base : NULL);
+    if (copied) ctx->compare.valid = false;
+    if (cached && !copied) {
++      /* Successful IOSurface download overwrites every byte. Preserve
++       * zero padding only on the general renderer path. */
++      memset(data_iov.iov_base, 0, data_size);
+       struct fl_compare *p = &ctx->compare;
+       struct virgl_renderer_resource_info r = {0};
+       const char *mode = getenv("FL_GPU_COMPARE");

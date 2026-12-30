@@ -81,11 +81,12 @@ void fl_map_handle_counts(unsigned *priv, unsigned *ro) {
         ++*ro;
 }
 static void remember_file_copy(zx_handle_t v, uintptr_t start, size_t size,
-                               const struct file *file, size_t offset) {
+                               const struct file *file, size_t offset, unsigned direct) {
     struct ro_source *s = ro_take(v, start, size);
     if (s && guest_rom_file(file) && offset < file->size) {
         s->rom = file->data + offset;
         s->available = file->size - offset;
+        s->direct_rom = direct;
     }
 }
 static void ro_seal_reset(void) {

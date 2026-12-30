@@ -12,6 +12,7 @@ struct ro_source {
     const unsigned char *rom;
     size_t available;
     struct ro_run live;
+    unsigned direct_rom;
 };
 static struct ro_source *ro_sources;
 // Index the same sources under the guest VM gate. A koid can have

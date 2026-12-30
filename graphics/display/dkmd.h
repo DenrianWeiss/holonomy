@@ -119,7 +119,13 @@ static inline int fl_dpu_product_get(zx_handle_t fb, struct fl_dpu_product *p) {
     int rc = fl_dpu_primary(p, FB_WIDTH, FB_HEIGHT, hz, edid, length);
     if (rc)
         return rc;
+    // The IOSurface window has only one plane. Let RenderService draw
+    // the cursor there. The QEMU-only backend still has a separate plane.
+#if FL_HOST_DISPLAY
+    p->cursor = 0;
+#else
     p->cursor = size == FL_SCANOUT_BYTES && fl_dpu_has_cursor(fb);
+#endif
     // dkmd_dpu.h master_hline_info. The VDI derives active time from
     // yres * hline_time / lane_byte_clk, rejecting clocks below 1 kHz.
     p->porch[0] = fb_mode_timing(hz, p->legacy_porch);

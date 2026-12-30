@@ -15,6 +15,11 @@ struct vi_connection {
     uint64_t tokens[HK_WAITS];
     zx_handle_t server, signal;
     struct vi_stream stream;
+#if FL_HOST_DISPLAY
+    // Parallel timestamps for completed touch packets only, independent
+    // of EVIOCSCLOCKID and of partial evdev reads. No coordinates.
+    struct { int64_t ingress, dispatch; } syn[VI_QUEUE];
+#endif
 };
 static struct vi_connection *vi_clients;
 static void vi_signal(struct vi_connection *c);
@@ -66,7 +71,7 @@ static void vi_trace(unsigned op, unsigned index, unsigned count) {
 static void vi_button(unsigned readback, unsigned index, struct vi_code event, unsigned value, int64_t ingress) {
     static unsigned samples[2];
     if (event.type != 1 || (event.code != 0x110 && event.code != 0x14a) ||
-        samples[readback] >= 64)
+        samples[readback] >= 512)
         return;
     ++samples[readback];
     char line[128];
@@ -104,7 +109,17 @@ static int vi_dispatch(void *arg) {
                 int64_t ns = vi_ingress_time(p.ingress_ns, mono, c->stream.clock ? mono : real);
                 if (count == 2)
                     vi_push(&c->stream, (struct vi_code){3, 0x2f, selected[p.index]}, ns);
+#if FL_HOST_DISPLAY
+                unsigned before = c->stream.head;
+#endif
                 vi_push(&c->stream, p.event, ns);
+#if FL_HOST_DISPLAY
+                if (p.index == 2 && !p.event.type && !p.event.code && c->stream.head != before) {
+                    unsigned slot = (c->stream.head + VI_QUEUE - 1) % VI_QUEUE;
+                    c->syn[slot].ingress = p.ingress_ns;
+                    c->syn[slot].dispatch = mono;
+                }
+#endif
                 if (!p.event.type && !p.event.code)
                     vi_signal(c);
             }
@@ -346,6 +361,19 @@ static int vi_service(zx_handle_t server, const struct request *r, struct vi_rep
             vi_trace(2, c->index, done);
         for (int i = 0; i < done; ++i)
             vi_button(1, c->index, rep->events[i].event, r->peer.ids[0], 0);
+#if FL_HOST_DISPLAY
+        static unsigned reports;
+        for (int i = 0; c->index == 2 && i < done && reports < 8192; ++i) {
+            if (rep->events[i].event.type || rep->events[i].event.code) continue;
+            unsigned slot = (c->stream.tail + VI_QUEUE - done + i) % VI_QUEUE;
+            char line[144];
+            int len = snprintf(line, sizeof line, "FL_TOUCH_SYN reader=%u in=%ld hub=%ld read=%ld\n",
+                               r->peer.ids[0], (long)(c->syn[slot].ingress/1000),
+                               (long)(c->syn[slot].dispatch/1000), (long)(zx_clock_get_monotonic()/1000));
+            zx_debug_write(line,len);
+            ++reports;
+        }
+#endif
         return done;
     }
     case VI_CLOCK: {

@@ -66,12 +66,16 @@ static mtx_t gate;
 // and cleared unconditionally before release.
 static _Thread_local uint64_t gate_boundary;
 static _Thread_local unsigned gate_thread_tid;
+// PAL callbacks also run on service threads that share guest TID zero.
+// Track ownership on the actual Zircon thread, independently of guest IDs.
+static _Thread_local int gate_owned_here;
 static _Atomic unsigned gate_owner_tid;
 static _Atomic int64_t gate_owner_ns;
 static _Atomic uint64_t gate_sample;
 #define GATE_LOCK() gate_acquire()
 #define GATE_UNLOCK() gate_release()
 static void gate_note_owner(void) {
+    gate_owned_here = 1;
     unsigned tid = gate_thread_tid;
     atomic_store_explicit(&gate_owner_tid, tid, memory_order_relaxed);
     atomic_store_explicit(&gate_owner_ns, zx_clock_get_monotonic(), memory_order_relaxed);
@@ -114,6 +118,7 @@ static void gate_release(void) {
     atomic_store_explicit(&gate_sample, 0, memory_order_relaxed);
     atomic_store_explicit(&gate_owner_tid, 0, memory_order_relaxed);
     atomic_store_explicit(&gate_owner_ns, 0, memory_order_relaxed);
+    gate_owned_here = 0;
     mtx_unlock(&gate);
     if (ordinal && (ordinal <= 24 || !(ordinal & (ordinal - 1))))
         LOG("FL_GATE_HOLD pid=%d tid=%u nr=%u start_ms=%ld hold_ms=%ld n=%u\n",
@@ -1767,9 +1772,9 @@ resume:;
                 struct frame_result cmp = frame_compare(&frame_ref, ld.base, x[30], x[29],
                                                         state->sp, x[9]);
                 LOG("FL_FRAME_CHECK pid=%d tid=%d unchanged=%d binding=%d frame_global=%d "
-                    "frame_reg=%d z=%u kicks=%u restores=%u\n", pid, tid, cmp.global_unchanged,
+                    "frame_reg=%d z=%u kicks=%u restores=%u frame_zero=%d\n", pid, tid, cmp.global_unchanged,
                     cmp.binding, cmp.frame_global, cmp.frame_reg, (unsigned)(state->cpsr >> 30) & 1,
-                    frame_ref.kicks, frame_ref.restores);
+                    frame_ref.kicks, frame_ref.restores, cmp.frame_zero);
             }
             guest_memory_fault_diag(x, arm.far, state->sp, state->pc, ld.base);
             LOG("FL_STOP pid=%d reason=%d pc=%lx ld_offset=%lx lr=%lx init_lr=%lx\n", pid, reason,
@@ -2035,6 +2040,32 @@ resume:;
             break;
         case FL_kill: {
             int target = (int)x[0];
+            if (target > 0 && x[1] == 1 && !strcmp(guest_domain(), "u:r:hishell_hap:s0")) {
+                static atomic_uint shell_hups;
+                if (atomic_fetch_add(&shell_hups, 1) < 4) {
+                    char frames[2048] = {0};
+                    GATE_LOCK();
+                    int rc = collect_frames(tid, state, frames, sizeof frames);
+                    // Only bounded descriptor metadata, never command text or buffers.
+                    extern int file_fd_socket_meta(int fd);
+                    for (unsigned j = 1; j <= 32 && j <= i; ++j) {
+                        struct history h = history[(i - j) % 32];
+                        if (h.nr != FL_read && h.nr != FL_write && h.nr != FL_close &&
+                            h.nr != FL_epoll_pwait && h.nr != FL_epoll_pwait2 &&
+                            h.nr != FL_epoll_ctl && h.nr != FL_wait4 && h.nr != FL_ioctl)
+                            continue;
+                        LOG("FL_SHELL_RECENT pid=%d tid=%d back=%u nr=%ld fd=%d sock=%d rc=%ld\n",
+                            pid, tid, j, h.nr, (int)h.a, file_fd_socket_meta((int)h.a), h.rc);
+                    }
+                    GATE_UNLOCK();
+                    LOG("FL_SHELL_HUP pid=%d tid=%d target=%d ms=%ld unwind=%d\n", pid, tid,
+                        target, (long)(zx_clock_get_monotonic()/1000000), rc);
+                    for (char *start = frames, *end; (end = strchr(start, '\n')); start = end + 1) {
+                        *end = 0;
+                        LOG("FL_SHELL_FRAME pid=%d tid=%d %s\n", pid, tid, start);
+                    }
+                }
+            }
             if (target == -1 || target == (-2147483647 - 1))
                 result = -95;
             else if (target > 0)
@@ -2512,6 +2543,20 @@ resume:;
             result = ksys_ioctl(x[0], x[1], x[2]);
             fl_trace_bind(NULL);
 #ifdef FL_CORE_IMAGES
+            if ((unsigned)x[1] == 0x44384411u && !strcmp(guest_domain(), "u:r:composer_host:s0")) {
+                static atomic_uint presents;
+                unsigned seq = atomic_fetch_add(&presents, 1) + 1;
+                if (seq <= 12 || !(seq & (seq - 1))) {
+                    lock_guest();
+                    uintptr_t base = vdi_policy_base(state->sp, x[29], trace_limit(state->sp), x[30]);
+                    unsigned rc = vdi_policy_sample(base, seq);
+                    unsigned level = 0;
+                    if (base && (vdi_field(base, 0x1ff538, &level, 4) || level > 3))
+                        level = 0;
+                    unlock_guest();
+                    LOG("FL_VDI_VALIDATE n=%u matched=%u stage=%u level=%u\n", seq, !!base, rc, level);
+                }
+            }
             unsigned codec_sample = binder_take_codec_error();
             if (codec_sample) {
                 codec_watch_error(codec_sample, tid, state->sp, x[29]);

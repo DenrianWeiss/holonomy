@@ -20,8 +20,12 @@ parser.add_argument('--touch', action='store_true')
 parser.add_argument('--touch-ms', type=int, help='touch hold duration in milliseconds (default 250)')
 parser.add_argument('--swipe-to', nargs=2, type=int, metavar=('X','Y'),
                     help='drag from --touch --click X Y to this point before releasing')
+parser.add_argument('--swipe-hz', type=int, choices=range(1,121), metavar='1..120',
+                    help='pace a continuous drag at this input rate (default 16 steps total)')
 parser.add_argument('--devices', action='store_true')
 args = parser.parse_args()
+if args.swipe_hz and not args.swipe_to:
+    parser.error('--swipe-hz requires --swipe-to')
 if args.swipe_to and not args.touch:
     parser.error('--swipe-to requires --touch --click X Y')
 if args.touch and not args.click:
@@ -122,9 +126,13 @@ elif args.click:
         qmp('input-send-event', events=[{'type':'btn','data':{'button':'touch','down':True}}])
         if args.swipe_to:
             ex, ey = args.swipe_to
-            for i in range(1, 17):
-                time.sleep((args.touch_ms or 480) / 16000)
-                px, py = x+(ex-x)*i/16, y+(ey-y)*i/16
+            duration = (args.touch_ms or 480) / 1000
+            steps = max(1, round(args.swipe_hz * duration)) if args.swipe_hz else 16
+            origin = time.monotonic()
+            for i in range(1, steps + 1):
+                time.sleep(max(0, origin + i * duration / steps - time.monotonic())
+                           if args.swipe_hz else duration / steps)
+                px, py = x+(ex-x)*i/steps, y+(ey-y)*i/steps
                 qmp('input-send-event', events=[mt('data','x',round(px*32767/(w-1))),
                                                 mt('data','y',round(py*32767/(h-1)))])
             time.sleep(.14)

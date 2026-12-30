@@ -36,6 +36,9 @@ unsigned fl_session_binder_owner(void);
 int fl_session_reap(int pid, unsigned generation);
 int liblinux_pal_set_control_terminal(struct tty_info *, int);
 int liblinux_pal_get_control_terminal_devno(unsigned *);
+// A devpts device number is only unique within one devpts instance.
+int fl_session_set_pty(struct tty_info *, int, zx_koid_t);
+void fl_session_release_pty(int, zx_koid_t);
 int liblinux_pal_get_sid(void);
 int liblinux_pal_get_sid_pgid(int *, int *);
 int liblinux_pal_get_pgid(void);

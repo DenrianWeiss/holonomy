@@ -1695,9 +1695,17 @@ static int serve(void *arg) {
 #ifdef FL_CORE_IMAGES
         if (!strcmp(req.path, FL_VTEST_PATH) && req.bind == 0) {
             unsigned session = 0;
-            if (req.peer.ids[1] == 1003 &&
-                !strncmp(req.peer.domain, "u:r:render_service:s0", sizeof req.peer.domain)) {
-                for (unsigned i = 0; i < FL_VTEST_SESSIONS; ++i) {
+#if FL_HOST_DISPLAY
+            int slot = memchr(req.peer.domain,0,sizeof req.peer.domain) ?
+                fl_renderer_slot(req.peer.domain,req.peer.ids[1]) : -1;
+            if (slot >= 0) result = vmux_connect(slot,&session);
+#else
+            unsigned first = 0;
+            unsigned limit = req.peer.ids[1] == 1003 &&
+                !strncmp(req.peer.domain,"u:r:render_service:s0",sizeof req.peer.domain)
+                ? FL_VTEST_SESSIONS : 0;
+            {
+                for (unsigned i = first; i < limit; ++i) {
                     result = atomic_exchange(&vtest_stream[i], 0);
                     if (!result)
                         continue;
@@ -1711,6 +1719,7 @@ static int serve(void *arg) {
                     result = 0;
                 }
             }
+#endif
             char note[96];
             int len = snprintf(note, sizeof note, "FL_VTEST hub pid=%u uid=%u online=%d session=%u\n",
                                req.peer.ids[0], req.peer.ids[1], !!result, session);

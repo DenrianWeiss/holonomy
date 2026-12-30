@@ -5,13 +5,13 @@
 #include "render-tx.h"
 #include "../fuchsia-extension/trace-port.h"
 // The launcher owns DMA and the producer side of the supervisor-only sockets.
-enum { VG_COUNT = FL_TRACE_PORT, VG_SLOTS = 8, VG_MTU = 65536, VG_RENDER_BYTES = 256 * 1024 };
+enum { VG_COUNT = FL_VTEST_SESSIONS + 4, VG_SLOTS = 32, VG_RX = 64, VG_MTU = 65536, VG_RENDER_BYTES = 256 * 1024 };
 struct vg_control { uint32_t port; uint16_t event, value; };
 struct vg_ring {
-    struct descriptor desc[VG_SLOTS];
-    uint16_t flags, avail, ring[VG_SLOTS], pad[2];
+    struct descriptor desc[VG_RX];
+    uint16_t flags, avail, ring[VG_RX], pad[2];
     uint16_t used_flags, used;
-    struct { uint32_t id, size; } response[VG_SLOTS];
+    struct { uint32_t id, size; } response[VG_RX];
     _Alignas(64) unsigned char data[VG_RENDER_BYTES];
 };
 _Static_assert(offsetof(struct vg_ring, used_flags) % 4 == 0, "split ring alignment");
@@ -19,7 +19,7 @@ struct vg_port {
     zx_handle_t tx, rx;
     unsigned ready, named, connected, online;
     size_t offset;
-    uint16_t render_read;
+    uint16_t render_read, rx_slots;
     struct vg_tx render_tx;
 };
 static struct {
@@ -64,31 +64,34 @@ static void vg_control_buffer(unsigned id) {
     BARRIER();
     REG(0x50) = 2;
 }
-// Keep eight independent receive descriptors posted. A QEMU chardev
-// often completes a short read even when more pixel data is pending.
-enum { VG_CHUNK = VG_RENDER_BYTES / VG_SLOTS };
+// QEMU may complete a descriptor for every short chardev read.
+// Negotiate the RX depth separately, keeping the pinned data size fixed.
+_Static_assert(VG_RENDER_BYTES % VG_RX == 0 && VG_RX >= VG_SLOTS, "RX ring geometry");
 static void vg_render_post(unsigned queue, unsigned id) {
     volatile struct vg_ring *r = &vg.rings[queue - 2];
+    unsigned slots = vg.port[(queue-4)/2].rx_slots;
+    unsigned chunk = VG_RENDER_BYTES / slots;
     uint16_t seq = r->avail;
     r->desc[id] = (struct descriptor){vg.pa + (queue - 2) * sizeof *r + offsetof(struct vg_ring, data)
-                                     + id * VG_CHUNK, VG_CHUNK, 2, 0};
-    r->ring[seq % VG_SLOTS] = id;
+                                     + id * chunk, chunk, 2, 0};
+    r->ring[seq % slots] = id;
     BARRIER();
     r->avail = (uint16_t)(seq + 1);
 }
 static int vg_render_receive(unsigned queue, struct vg_port *p, uint64_t *total, int *busy) {
     volatile uint32_t *regs = vg.regs;
     volatile struct vg_ring *r = &vg.rings[queue - 2];
+    unsigned slots = p->rx_slots, chunk = VG_RENDER_BYTES / slots;
     uint16_t start = p->render_read;
-    while (p->render_read != r->used && (uint16_t)(p->render_read - start) < VG_SLOTS) {
+    while (p->render_read != r->used && (uint16_t)(p->render_read - start) < slots) {
         BARRIER();
-        unsigned slot = p->render_read % VG_SLOTS;
+        unsigned slot = p->render_read % slots;
         unsigned id = r->response[slot].id, n = r->response[slot].size;
-        if (id >= VG_SLOTS || n > VG_CHUNK || p->offset > n)
+        if (id >= slots || n > chunk || p->offset > n)
             return ZX_ERR_IO;
         if (p->online && p->offset != n) {
             size_t written = 0;
-            int rc = zx_socket_write(p->tx, 0, (const void *)(r->data + id * VG_CHUNK + p->offset),
+            int rc = zx_socket_write(p->tx, 0, (const void *)(r->data + id * chunk + p->offset),
                                      n - p->offset, &written);
             if (rc && rc != ZX_ERR_SHOULD_WAIT)
                 return rc;
@@ -227,7 +230,7 @@ static int vg_ctrl(const unsigned char *data, unsigned len) {
     if (msg.event == 6)
         p->connected = !!msg.value;
     if (msg.event == 7 && p->ready) {
-        static const char *const names[] = {"fl.ffs.adb", "fl.ffs.hdc", "fl.virgl", "fl.virgl4", "fl.virgl5", "fl.trace"};
+        static const char *const names[] = {"fl.ffs.adb", "fl.ffs.hdc", "fl.virgl", "fl.virgl4", "fl.virgl5", "fl.trace", "fl.display"};
         _Static_assert(sizeof names / sizeof *names == VG_COUNT, "one name per port");
         const char *name = names[msg.port - 1];
         size_t n = len - sizeof msg;
@@ -282,10 +285,14 @@ static int vg_worker(void *arg) {
                 rc = ZX_ERR_IO;
                 break;
             }
-            rc = vg_ctrl((const unsigned char *)vg.rings->data + 512 * id, n);
+            // One ADD can synchronously produce NAME and OPEN when
+            // acknowledged. Replenish before responding, even on a burst.
+            unsigned char message[512];
+            memcpy(message,(const void *)(vg.rings->data + 512 * id),n);
+            vg_control_buffer(id);
+            rc = vg_ctrl(message,n);
             if (rc)
                 break;
-            vg_control_buffer(id);
             busy = 1;
         }
         for (unsigned i = 4; !rc && i < 4 + 2 * vg.count; i += 2) {
@@ -382,10 +389,11 @@ static int vg_worker(void *arg) {
         if (!busy) {
             // Incoming replies have no local signal. Use a timed wait and
             // wake immediately on a guest command if TX is available.
-            zx_wait_item_t items[FL_VTEST_SESSIONS];
+            zx_wait_item_t items[FL_VTEST_SESSIONS+1];
             unsigned count = 0;
             // Do not wake for individual log lines. Coalesce for up to 10 ms.
-            for (unsigned j = 2; j < vg.count && j < FL_TRACE_PORT - 1; ++j) {
+            for (unsigned j = 2; j < vg.count; ++j) {
+                if (j == FL_TRACE_PORT-1) continue;
                 struct vg_port *p = &vg.port[j];
                 if (!p->online)
                     continue;
@@ -500,7 +508,13 @@ static int vg_start(uintptr_t mmio, zx_handle_t iommu) {
         uint64_t base = vg.pa + (i-2) * sizeof *r;
         uint64_t avail = base + offsetof(struct vg_ring, flags);
         uint64_t used = base + offsetof(struct vg_ring, used_flags);
-        REG(0x38) = VG_SLOTS;
+        unsigned slots = VG_SLOTS;
+        if (i >= 8 && !(i & 1) && i != 2 + 2 * FL_TRACE_PORT) {
+            if (REG(0x34) >= VG_RX) slots = VG_RX;
+            vg.port[(i-4)/2].rx_slots = slots;
+            LOG("FL_RENDER_RX queue=%u slots=%u chunk=%u\n",i,slots,VG_RENDER_BYTES/slots);
+        }
+        REG(0x38) = slots;
         REG(0x80) = base;
         REG(0x84) = base >> 32;
         REG(0x90) = avail;
@@ -521,8 +535,9 @@ static int vg_start(uintptr_t mmio, zx_handle_t iommu) {
         vg_control_buffer(i);
     for (unsigned i = 4; i <= 6; i += 2)
         vg_post(i, VG_MTU);
-    for (unsigned queue = 8; queue < 4 + 2 * vg.count && queue < 2 + 2 * FL_TRACE_PORT; queue += 2) {
-        for (unsigned id = 0; id < VG_SLOTS; ++id)
+    for (unsigned queue = 8; queue < 4 + 2 * vg.count; queue += 2) {
+        if (queue == 2 + 2 * FL_TRACE_PORT) continue;
+        for (unsigned id = 0; id < vg.port[(queue-4)/2].rx_slots; ++id)
             vg_render_post(queue, id);
         BARRIER();
         REG(0x50) = queue;

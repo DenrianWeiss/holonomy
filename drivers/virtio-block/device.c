@@ -97,6 +97,12 @@ static int setup(zx_handle_t bti, volatile uint32_t *regs, struct disk *disk) {
     REG(0x70) = 15;
     return 0;
 }
+#ifdef FL_PIXEL_TEST
+#include <threads.h>
+#include <stdatomic.h>
+#include "gadget.inc"
+_Atomic zx_handle_t fl_trace_writer;
+#endif
 #ifdef FL_CORE_LAUNCH
 #include "input.inc"
 #include "gadget.inc"
@@ -167,6 +173,9 @@ int disks_start(void) {
         LOG("FL_DISK id=%u slot=%d read-only bytes=%lu\n", n, i, devices[n].size);
         n++;
     }
+#ifdef FL_PIXEL_TEST
+    TRY(vg_start(addr, iommu));
+#endif
 #ifdef FL_CORE_LAUNCH
     core_system = system;
     if (input_start(addr, iommu) || vg_start(addr, iommu) || fl_vnet_start(addr, iommu)) {
@@ -244,6 +253,9 @@ int disk_read(unsigned disk, uint64_t offset, void *dst, size_t count) {
 // Caller has detached the pager and joined its only queue producer.
 int disks_stop(void) {
     int first = 0;
+#ifdef FL_PIXEL_TEST
+    first = vg_stop();
+#endif
 #ifdef FL_CORE_LAUNCH
     extern int fl_ethernet_stop(void);
     first = fl_ethernet_stop();

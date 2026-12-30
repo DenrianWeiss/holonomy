@@ -138,7 +138,7 @@ static int flush_rect(struct fl_cursor_rect r) {
     return submit(0x104, flush, 6, 0x1100, 24);
 }
 
-static int update_scanout(int full) {
+static int update_scanout(int full, const struct fl_cursor_rect *damage) {
     struct fl_cursor_rect screen = {0, 0, FB_WIDTH, FB_HEIGHT};
     struct fl_cursor_rect next = previous;
     if (cursor && fl_cursor_lock(cursor)) {
@@ -154,8 +154,14 @@ static int update_scanout(int full) {
         cursor_serial = serial;
     } else if (!full)
         return 0;
+    // A cursor plane overlays the primary. Restore its previous footprint
+    // with a full transfer unless both frames have no cursor.
+    if (full && damage && !previous.w && !next.w) {
+        screen = *damage;
+        if (!screen.w) return 0;
+    }
     if (full)
-        CHECK(transfer_rect(screen, 0));
+        CHECK(transfer_rect(screen, (screen.y * FB_WIDTH + screen.x) * 4));
     else if (previous.w)
         CHECK(transfer_rect(previous, (previous.y * FB_WIDTH + previous.x) * 4));
     if (next.w)
@@ -197,8 +203,25 @@ static unsigned mean_us(struct scan_cost cost) {
     return cost.samples ? (unsigned)(cost.total / cost.samples / 1000) : 0;
 }
 
+#if FL_HOST_DISPLAY
+#include "host-present.h"
+#endif
 static thrd_t worker;
 static atomic_int stopping;
+static int panel_tick(zx_time_t *next, uint32_t off, struct scan_cost *cost) {
+    zx_time_t begin = zx_clock_get_monotonic();
+    if (begin < *next)
+        return 0;
+    *next = fb_next_refresh(guest_fb, *next);
+    if (off)
+        return 0;
+    int rc = fb_vsync_publish(guest_fb);
+    if (!rc && cursor)
+        __atomic_fetch_add(&cursor->vsync, 1, __ATOMIC_RELEASE);
+    sample_cost(cost, begin);
+    return rc;
+}
+
 static int refresh(void *unused) {
     zx_time_t deadline = zx_clock_get_monotonic();
     uint32_t off = 0, last_frame = 0;
@@ -207,19 +230,63 @@ static int refresh(void *unused) {
     unsigned presented = 0, previous_moves = 0;
     struct scan_cost upload = {0}, vsync = {0};
     (void)unused;
+    zx_time_t next = fb_next_refresh(guest_fb, deadline);
     for (;;) {
-        deadline = fb_next_refresh(guest_fb, deadline);
-        zx_nanosleep(deadline);
+#if FL_HOST_DISPLAY
+        // Clear before reading the frame counter, so a racing publication
+        // either participates in this transfer or remains signaled.
+        zx_status_t wake = zx_object_wait_one(guest_fb, FB_READY_SIGNAL, next, NULL);
+        if (!wake)
+            zx_object_signal(guest_fb, FB_READY_SIGNAL, 0);
+        else if (wake != ZX_ERR_TIMED_OUT)
+            zx_nanosleep(next);
+#else
+        zx_nanosleep(next);
+#endif
         if (atomic_load(&stopping))
             return 0;
         uint32_t requested;
         int rc = fb_power_word(guest_fb, 4, &requested);
+        // Latch the already completed scanout at the panel boundary
+        // before starting another synchronous host transfer. Do not
+        // advertise the pending frame, or tick across a power transition.
+        int served = 0;
+#if FL_HOST_DISPLAY
+        if (!rc && !requested && !off && zx_clock_get_monotonic() >= next) {
+            rc = panel_tick(&next, off, &vsync);
+            served = 1;
+        }
+#endif
         uint32_t frame = 0, direct = 0;
         if (!rc && !requested)
             rc = fb_power_word(guest_fb, FB_FRAME_COUNT, &frame);
         if (!rc && !requested)
             rc = fb_power_word(guest_fb, FB_DIRECT, &direct);
+        const struct fl_cursor_rect *damage = NULL;
         int transfer = fb_needs_transfer(last_frame, frame, off, direct);
+#if FL_HOST_DISPLAY
+        struct fl_cursor_rect dirty;
+        uint32_t expected = 0;
+        if (!rc && !off && !requested && !direct && transfer && frame && host_visible && frame == last_frame+1u) {
+            struct fl_host_selection current;
+            if (!zx_vmo_read(guest_fb,&current,FB_BYTES+FL_HOST_CURRENT,sizeof current) &&
+                current.image.frame == frame && current.image.koid && current.image.token) {
+                struct fl_host_damage d = current.damage;
+                if (fl_host_damage_valid(d,host_visible,FB_WIDTH,FB_HEIGHT)) {
+                    dirty = (struct fl_cursor_rect){d.left,d.top,d.right-d.left,d.bottom-d.top};
+                    expected = current.image.token;
+                }
+                if (fl_host_reuse(current,host_visible,last_frame,frame)) {
+                    static unsigned skipped;
+                    last_frame = frame;
+                    transfer = 0;
+                    ++skipped;
+                    if (!(skipped & (skipped-1)))
+                        LOG("FL_IO_REUSE n=%u frame=%u token=%u\n",skipped,frame,host_visible);
+                }
+            }
+        }
+#endif
         if (!rc && requested != off) {
             // Resource zero disables scanout without destroying the guest
             // framebuffer. Reattach the same resource when the panel wakes.
@@ -232,19 +299,30 @@ static int refresh(void *unused) {
                         requested ? 0u : 1u, requested ? 0u : 1u,
                         (long)(zx_clock_get_monotonic() / 1000000));
                 off = requested;
+#if FL_HOST_DISPLAY
+                if (off) host_present(0);
+#endif
                 rc = fb_power_applied(guest_fb, off);
             }
         }
         if (!rc && !off && (transfer || (cursor && __atomic_load_n(&cursor->serial, __ATOMIC_ACQUIRE) != cursor_serial))) {
             zx_time_t begin = zx_clock_get_monotonic();
-            rc = update_scanout(transfer);
+#if FL_HOST_DISPLAY
+            if (transfer) {
+                host_present(direct ? 0 : frame);
+                if (expected && expected == host_visible && !previous.w &&
+                    (!cursor || !__atomic_load_n(&cursor->active,__ATOMIC_ACQUIRE)))
+                    damage = &dirty;
+            }
+#endif
+            rc = update_scanout(transfer, damage);
             sample_cost(&upload, begin);
             if (!rc) {
-                if (frame != last_frame && frame <= 2048) {
+                if (frame != last_frame && frame <= 8192) {
                     zx_time_t end = zx_clock_get_monotonic();
-                    LOG("FL_SCAN_FRAME id=%u end=%ld upload=%ld delta=%u\n",
+                    LOG("FL_SCAN_FRAME id=%u end=%ld upload=%ld delta=%u pixels=%u\n",
                         frame, (long)(end / 1000), (long)((end - begin) / 1000),
-                        frame - last_frame);
+                        frame - last_frame, damage ? damage->w * damage->h : FB_WIDTH * FB_HEIGHT);
                 }
                 presented += frame != last_frame;
                 last_frame = frame;
@@ -253,13 +331,10 @@ static int refresh(void *unused) {
         } else if (!rc && !off) {
             ++reused;
         }
-        if (!rc && !off) {
-            zx_time_t begin = zx_clock_get_monotonic();
-            rc = fb_vsync_publish(guest_fb);
-            if (!rc && cursor)
-                __atomic_fetch_add(&cursor->vsync, 1, __ATOMIC_RELEASE);
-            sample_cost(&vsync, begin);
-        }
+        // A transfer which began before the tick can cross it. Coalesce
+        // missed periods, without issuing catch-up signals in a burst.
+        if (!served && !rc)
+            rc = panel_tick(&next, off, &vsync);
         // A vsync tick or a cursor-only upload is not a new client frame.
         zx_time_t now = zx_clock_get_monotonic();
         if (now - window >= 1000000000LL) {
@@ -394,6 +469,12 @@ int fl_virtgpu_start(volatile uint32_t *mmio, zx_handle_t bti, uint32_t features
                             ZX_RIGHT_READ | ZX_RIGHT_WRITE | ZX_RIGHT_MAP | ZX_RIGHT_DUPLICATE |
                                 ZX_RIGHT_TRANSFER | ZX_RIGHT_GET_PROPERTY | ZX_RIGHT_WAIT | ZX_RIGHT_SIGNAL,
                             &guest_fb));
+#if FL_HOST_DISPLAY && defined(FL_PANEL_BOOT_HZ)
+    // The display HAL queries modes before LCDKit sends its first safe
+    // rate. Start the actual software clock before publishing the panel.
+    CHECK(fb_set_floor(guest_fb, FL_PANEL_BOOT_HZ));
+    LOG("FL_PANEL_BOOT hz=%u\n", fb_refresh_hz(guest_fb));
+#endif
     if (thrd_create(&worker, refresh, NULL) != thrd_success)
         return -12;
     LOG("FL_DISPLAY scanout " FB_TAG " XRGB8888 virtio-gpu 2D\n");

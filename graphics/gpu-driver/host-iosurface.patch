@@ -1,0 +1,248 @@
+--- a/vtest/meson.build
++++ b/vtest/meson.build
+@@ -70,13 +70,17 @@
+ 
+ virgl_test_server_sources = [
+    'vtest_main.c',
++   'host-iosurface.m',
+ ]
+ 
++add_languages('objc', native: false)
+ virgl_test_server = executable(
+    'virgl_test_server',
+    virgl_test_server_sources,
+    link_with: [libvtest],
+-   dependencies : [libvirglrenderer_dep, gallium_dep],
++   link_args: ['-framework','AppKit','-framework','QuartzCore','-framework','IOSurface','-framework','CoreGraphics'],
++
++   dependencies : [libvirglrenderer_dep, gallium_dep, dependency('epoxy')],
+    install : true
+ )
+ 
+--- a/vtest/vtest_main.c
++++ b/vtest/vtest_main.c
+@@ -24,7 +24,8 @@
+ 
+ #include "vtest_server.h"
+ 
++extern int fl_io_main(int,char **);
+ int main(int argc, char** argv) {
+-    return vtest_main(argc, argv);
++    return fl_io_main(argc, argv);
+ }
+ 
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -718,6 +718,8 @@
+    vtest_server_close_socket();
+ }
+ 
++extern int vtest_iosurface(uint32_t);
++extern void vtest_io_cancel(void);
+ static const struct vtest_command {
+    const char *name;
+    int (*dispatch)(uint32_t);
+@@ -726,6 +728,7 @@
+ #define HANDLER(N, n, init_context) \
+    [VCMD_##N] = { #N, vtest_##n, init_context }
+ 
++   [39] = { "FL_IOSURFACE", vtest_iosurface, true },
+    HANDLER(GET_CAPS,                send_caps,             false),
+    HANDLER(RESOURCE_CREATE,         create_resource,       true ),
+    HANDLER(RESOURCE_UNREF,          resource_unref,        true ),
+@@ -826,6 +829,8 @@
+ 
+    vtest_set_current_context(client->context);
+ 
++   if (header[1] != VCMD_TRANSFER_GET || header[0] != VCMD_TRANSFER_HDR_SIZE)
++      vtest_io_cancel();
+    void *trace_scope = TRACE_SCOPE_BEGIN(cmd->name);
+    ret = cmd->dispatch(header[0]);
+    TRACE_SCOPE_END(trace_scope);
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -179,6 +179,9 @@
+    unsigned protocol_version;
+    unsigned capset_id;
+    struct fl_compare compare;
++   void *iosurface;
++   uint32_t io_serial, io_active;
++   uint32_t io_pending, io_handle, io_format, io_tex, io_flags;
+    bool context_initialized;
+ 
+    struct util_hash_table *resource_table;
+@@ -747,6 +750,8 @@
+    ctx->out_fd = out_fd;
+ 
+    ctx->debug_name = NULL;
++   ctx->iosurface = NULL;
++   ctx->io_serial = ctx->io_active = ctx->io_pending = 0;
+    memset(&ctx->compare, 0, sizeof(ctx->compare));
+    memset(&ctx->readback, 0, sizeof(ctx->readback));
+    ctx->previous = NULL;
+@@ -897,6 +902,8 @@
+    for (unsigned i = 0; i < 3; i++)
+       free(ctx->readback.saved[i]);
+    free(ctx->readback.pixels);
++   extern void fl_io_destroy(void *);
++   fl_io_destroy(ctx->iosurface);
+    fl_compare_close(&ctx->compare);
+    free(ctx->readback.packet);
+    free(ctx->previous);
+@@ -1788,6 +1795,36 @@
+    return ret;
+ }
+ 
++void vtest_io_cancel(void);
++void vtest_io_cancel(void)
++{
++   vtest_get_current_context()->io_pending = 0;
++}
++
++/* Command 39 mode 1 has just snapshotted the producer before this GET.
++ * Consume once. Any intervening command, including unref, cancels the lease. */
++static bool vtest_io_copy(struct vtest_context *ctx, struct vtest_resource *res,
++                          const struct vtest_transfer_args *a, uint32_t size,
++                          bool transfer, void *dst)
++{
++   extern int fl_io_download(uint32_t, int, void *);
++   uint32_t token = ctx->io_pending;
++   ctx->io_pending = 0;
++   if (!token || !transfer || size != 8294400 || !res->flat_2d ||
++       ctx->io_handle != a->handle || a->level || a->offset ||
++       a->box.x || a->box.y || a->box.z || a->box.w != 1920 ||
++       a->box.h != 1080 || a->box.d != 1 || a->stride != 7680 ||
++       (a->layer_stride && a->layer_stride != size))
++      return false;
++   struct virgl_renderer_resource_info r = {0};
++   if (virgl_renderer_resource_get_info(res->res_id, &r) ||
++       r.tex_id != ctx->io_tex || r.flags != ctx->io_flags ||
++       r.virgl_format != ctx->io_format || r.width != 1920 ||
++       r.height != 1080 || r.stride != 7680)
++      return false;
++   return !fl_io_download(token, r.virgl_format == VIRGL_FORMAT_R8G8B8A8_UNORM, dst);
++}
++
+ static int vtest_transfer_get_internal(struct vtest_context *ctx,
+                                        struct vtest_transfer_args *args,
+                                        uint32_t data_size,
+@@ -1834,8 +1871,12 @@
+    }
+ 
+    bool cached = data_size && data_iov.iov_base == ctx->readback.pixels;
+-   uint64_t begin = cached ? readback_us() : 0;
+-   if (cached) {
++   uint64_t begin = cached || ctx->io_pending ? readback_us() : 0;
++   uint32_t pending = ctx->io_pending;
++   bool copied = vtest_io_copy(ctx, res, args, data_size, do_transfer,
++                               data_size ? data_iov.iov_base : NULL);
++   if (copied) ctx->compare.valid = false;
++   if (cached && !copied) {
+       struct fl_compare *p = &ctx->compare;
+       struct virgl_renderer_resource_info r = {0};
+       const char *mode = getenv("FL_GPU_COMPARE");
+@@ -1892,7 +1933,7 @@
+          return 0;
+       }
+    }
+-   if (do_transfer) {
++   if (do_transfer && !copied) {
+       ret = virgl_renderer_transfer_read_iov(res->res_id,
+                                              ctx->ctx_id,
+                                              args->level,
+@@ -1910,12 +1951,15 @@
+             return -EIO;
+          }
+       }
+-   } else if (data_size) {
++   } else if (!do_transfer && data_size) {
+       memset(data_iov.iov_base, 0, data_iov.iov_len);
+    }
+ 
+    if (data_size) {
+-      uint64_t ready = cached ? readback_us() : 0;
++      uint64_t ready = cached || pending ? readback_us() : 0;
++      if (pending && pending <= 4096)
++         fprintf(stderr, "FL_IO_GET token=%u copied=%u us=%llu\n",
++                 pending, copied, (unsigned long long)(ready - begin));
+       if (cached)
+          select_target(ctx, args->handle, data_iov.iov_base, data_size);
+       ret = encode ? vtest_zlib_get(ctx, data_iov.iov_base, data_size)
+@@ -2080,6 +2124,77 @@
+    return ret;
+ }
+ 
++extern int fl_io_submit(void **, unsigned, int, uint64_t, uint32_t *);
++int vtest_iosurface(uint32_t length_dw);
++int vtest_iosurface(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t id, result = 0;
++   if (length_dw == 2 || length_dw == 3) {
++      extern int fl_io_read(void *, unsigned, unsigned, unsigned char *);
++      uint32_t req[3];
++      if (ctx->input->read(ctx->input, req, 4*length_dw) != (int)(4*length_dw))
++         return -EINVAL;
++      if (req[0] && ctx->io_active == req[0]) {
++         if (length_dw == 2 && req[1] == 0) {
++            ctx->io_active = 0;
++            result = 1;
++         } else if (length_dw == 3) {
++            unsigned char pixels[65536];
++            if (!fl_io_read(ctx->iosurface, req[1], req[2], pixels)) {
++               if (vtest_block_write(ctx->out_fd, &req[2], 4) != 4) return -EIO;
++               return vtest_block_write(ctx->out_fd, pixels, req[2]) == (int)req[2] ? 0 : -EIO;
++            }
++         }
++      }
++      return vtest_block_write(ctx->out_fd, &result, 4) == 4 ? 0 : -EIO;
++   }
++   uint64_t key = 0;
++   bool prepare = false;
++   if (length_dw == 4) {
++      uint32_t submit[4];
++      if (ctx->input->read(ctx->input, submit, sizeof submit) != sizeof submit)
++         return -EINVAL;
++      id = submit[0];
++      key = submit[1] | ((uint64_t)submit[2] << 32);
++      const char *readback = getenv("FL_IO_READBACK");
++      prepare = submit[3] == 1;
++      if (!key || submit[3] > 1 ||
++          (prepare && (!readback || strcmp(readback, "1") || ctx->protocol_version)))
++         return vtest_block_write(ctx->out_fd, &result, 4) == 4 ? 0 : -EIO;
++   } else if (length_dw != 1 || ctx->input->read(ctx->input, &id, 4) != 4)
++      return -EINVAL;
++   uint64_t begin = readback_us();
++   struct vtest_resource *res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(id));
++   struct virgl_renderer_resource_info r = {0};
++   if (res && res->flat_2d && !virgl_renderer_resource_get_info(res->res_id, &r) &&
++       r.tex_id && r.width == 1920 && r.height == 1080 && r.stride == 7680 &&
++       (r.virgl_format == VIRGL_FORMAT_R8G8B8A8_UNORM ||
++        r.virgl_format == VIRGL_FORMAT_B8G8R8A8_UNORM) && (key || !ctx->io_active) &&
++       ctx->io_serial != UINT32_MAX &&
++       !fl_io_submit(&ctx->iosurface, r.tex_id, !!(r.flags & VIRGL_RESOURCE_Y_0_TOP),
++                     key, &ctx->io_serial)) {
++      result = ctx->io_serial;
++      if (!key)
++         ctx->io_active = result;
++      if (prepare) {
++         ctx->io_pending = result;
++         ctx->io_handle = id;
++         ctx->io_format = r.virgl_format;
++         ctx->io_tex = r.tex_id;
++         ctx->io_flags = r.flags;
++      }
++   }
++   if (key) {
++      static unsigned samples;
++      ++samples;
++      if (samples <= 4096 || !(samples & 127))
++         fprintf(stderr, "FL_IO_PUBLISH n=%u id=%u fmt=%u token=%u us=%llu\n",
++                 samples, id, r.virgl_format, result, (unsigned long long)(readback_us() - begin));
++   }
++   return vtest_block_write(ctx->out_fd, &result, 4) == 4 ? 0 : -EIO;
++}
++
+ int vtest_transfer_get(UNUSED uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();

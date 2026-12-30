@@ -10,6 +10,8 @@ int debug_pseudo_fork_send(zx_handle_t channel);
 int debug_pseudo_fork_receive(zx_handle_t channel);
 int pty_fork_snapshot(zx_handle_t channel, unsigned *count_out);
 int pty_fork_inherit(zx_handle_t channel, unsigned count);
+void fifo_fork_finish(int launched);
+void fifo_fork_resume(void);
 int sb_snapshot_extra_fds(zx_handle_t channel, unsigned *count);
 int sb_inherit_extra_fds(zx_handle_t channel, unsigned count);
 int fb34_snapshot(zx_handle_t channel, unsigned *count);
@@ -767,6 +769,7 @@ static int restore_guest_inner(zx_handle_t v, struct image *init, struct image *
     memcpy(limits, snap.limits, sizeof limits);
     fl_mlock_limit(&locked, limits[R_MEMLOCK][0]);
     pid = snap.pid;
+    fifo_fork_resume();
     pidns_root = fl_pidns_root();
     fork_set_tid = snap.set_tid;
     if (pidns_root || fl_private_netns())
@@ -901,6 +904,7 @@ static long clone_guest(struct image init, struct image ld, zx_restricted_state_
         rc = launch_fork(runner_vmo, next_vdso, v, endpoint, rx, &proc);
     else
         zx_handle_close(rx);
+    fifo_fork_finish(!rc);
     int64_t launch_ns = zx_clock_get_monotonic() - launch_t0;
     LOG("FL_SNAP_PART pid=%d child=%d ms=%ld maps_ns=%ld idx_ns=%ld loop_ns=%ld vmo_ns=%ld "
         "copy_ns=%ld dir_ns=%ld fd_ns=%ld launch_ns=%ld scoped=%u\n",

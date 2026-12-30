@@ -43,6 +43,7 @@ static inline int hm_prefix(const char *s, const char *p) {
     size_t n = strlen(p);
     return !strncmp(s, p, n) && (!s[n] || s[n] == '/');
 }
+#include "sharefs-home.h"
 // Return the suffix within the mounted view, never an unchecked user id.
 static inline const char *hm_path(const char *path, unsigned *user, unsigned *kind) {
     const char *s;
@@ -75,6 +76,8 @@ static inline const char *hm_path(const char *path, unsigned *user, unsigned *ki
     return hm_user(&s, user) ? s : NULL;
 }
 static inline int hm_translate(const struct hm_state *state, char path[512], unsigned uid) {
+    if (!strncmp(path, "/mnt/user/", 10))
+        return home_translate(state, path, uid);
     unsigned user, kind;
     const char *suffix = hm_path(path, &user, &kind);
     if (!suffix)

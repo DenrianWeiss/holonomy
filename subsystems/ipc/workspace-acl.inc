@@ -79,6 +79,8 @@ static int ws_acl_dispatch(struct ws_acl_message *m, struct ws_acl_reply *r,
             rc = m->action == ACL_WRITE ? -EOPNOTSUPP : -ENODATA;
         } else {
             rc = ws_acl_apply(m, r, &s->access_acl, &s->info.mode, s->info.uid);
+            if (!rc && s->links > 1 && m->action == ACL_WRITE)
+                wsf_update_links_locked(s);
         }
     }
     pthread_mutex_unlock(&wsfile_gate);

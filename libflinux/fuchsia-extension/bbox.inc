@@ -271,6 +271,9 @@ static long bbox_ctl(int fd, unsigned cmd, uintptr_t arg) {
             return -EFAULT;
         if (!admin && a.op >= 0xbfac0004u)
             return -EPERM;
+        extern uint32_t fl_board_install_grace(void) __attribute__((weak));
+        if (fl_board_install_grace && s->stage != BBOX_SUCCESS)
+            a.timeout = bbox_install_timeout(&a,pid,s->last-s->start,fl_board_install_grace());
         return bbox_action_ctl(s, &a, pid, pid == 1 ? bbox_timer_transition : NULL);
     }
     case 0x44004266: {

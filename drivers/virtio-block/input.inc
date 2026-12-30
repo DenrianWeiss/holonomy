@@ -146,6 +146,7 @@ static int input_setup(volatile uint32_t *regs, struct input_transport *t, struc
 }
 static int input_pump(void *arg) {
     (void)arg;
+    zx_time_t active_until = 0;
     while (atomic_load(&input_running)) {
         for (unsigned n = 0; n < input_board.count; ++n) {
             struct input_transport *t = &input_links[n];
@@ -165,6 +166,8 @@ static int input_pump(void *arg) {
                 struct input_batch *b = &t->pending;
                 if (b->next == b->count) {
                     int64_t stamp = zx_clock_get_monotonic();
+                    if (q->data[id].type == 2 || q->data[id].type == 3)
+                        active_until = stamp + 50000000;
                     input_route(&input_routes, n, q->data[id], b);
                     for (unsigned j = 0; j < b->count; ++j)
                         b->out[j].ingress_ns = stamp;
@@ -190,7 +193,10 @@ static int input_pump(void *arg) {
             BARRIER();
             REG(0x50) = 0;
         }
-        zx_nanosleep(zx_deadline_after(4000000));
+        // Poll more closely only during a burst of motion. A 50 ms
+        // tail bridges 30/60 Hz reports without spinning on idle devices.
+        zx_time_t now = zx_clock_get_monotonic();
+        zx_nanosleep(now + (now < active_until ? 500000 : 4000000));
     }
 done:
     zx_handle_close(input_tx);

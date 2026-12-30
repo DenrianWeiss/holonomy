@@ -595,6 +595,8 @@ static int stream_addr_canonical(unsigned netns, const unsigned char *sun_path, 
 }
 
 static long event_call(long nr, uint64_t *x, char path[512]);
+#include "vtest-drain.inc"
+
 static long event_dispatch(long nr, uint64_t *x, char path[512]) {
     int fd = x[0];
     const struct file *file = by_fd(fd);
@@ -1695,8 +1697,17 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
             stream_key_ok = 1;
         }
         if (stream_key_ok && address[2] && !strcmp(stream_store, FL_VTEST_PATH)) {
+#if FL_HOST_DISPLAY
+            unsigned pid, uid, gid;
+            guest_ids(&pid,&uid,&gid);
+            if (nr != FL_connect || fl_renderer_slot(guest_domain(),uid) < 0)
+                return -EACCES;
+#else
             if (nr != FL_connect || strcmp(guest_domain(), "u:r:render_service:s0"))
                 return -EACCES;
+#endif
+            if (handles[fd].connected)
+                return -EISCONN;
             handles[fd].connected = hub_endpoint(stream_store, 0);
             if (!handles[fd].connected)
                 return -ECONNREFUSED;
@@ -2094,6 +2105,13 @@ static long event_dispatch(long nr, uint64_t *x, char path[512]) {
                 return rc;
             vec = list.v;
         }
+        // Drain immediately available bytes without dropping the VM gate
+        // and re-entering through the interrupt wait for each chunk.
+        if (nr == FL_read && handles[fd].spawn_side == FL_VTEST_STREAM && !record) {
+            long result;
+            if (vtest_drain(handles[fd].connected, vec, &result))
+                return result;
+        }
         // Scalar vtest I/O has no imported iovec. Batch large transfers
         // without changing the atomic write limit for pipes.
         if (!message && !vector && handles[fd].spawn_side == FL_VTEST_STREAM)
@@ -2431,7 +2449,13 @@ static long event_call(long nr, uint64_t *x, char path[512]) {
         nr == FL_sendmmsg) {
         int fd = x[0];
         const struct file *node = by_fd(fd);
-        if ((node == &socket_node && nr != FL_sendmmsg && !handles[fd].pipe_end) ||
+        // A pipe is backed by a Zircon socket, but write(2)/writev(2)
+        // on its orphaned writer must signal the calling thread even
+        // though the endpoint has no SOCK_STREAM type or message flags.
+        if (node == &socket_node && handles[fd].pipe_end) {
+            signal_pipe = pipe_write_sigpipe(handles[fd].pipe_end,
+                                             nr == FL_write || nr == FL_writev);
+        } else if ((node == &socket_node && nr != FL_sendmmsg) ||
             node == &inet_socket_node) {
             unsigned flags = nr == FL_sendmsg ? x[2] :
                              nr == FL_sendto || nr == FL_sendmmsg ? x[3] : 0;

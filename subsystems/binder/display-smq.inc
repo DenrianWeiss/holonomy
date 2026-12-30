@@ -28,7 +28,10 @@ struct display_input {
     uint32_t display, layer, sequence;
     unsigned tag, cached, fence, address, valid;
 };
+#include "../display/dual-plane.h"
 struct display_batch {
+    struct fl_plane planes[4];
+    unsigned plane_count;
     struct display_input input;
     unsigned inputs;
     uint32_t count, mask, first, last, words;
@@ -38,6 +41,8 @@ struct display_batch {
     unsigned requests, mode_valid;
     uint32_t changed, flush;
     unsigned validated;
+    unsigned choices;
+    struct { uint32_t layer, type; } choice[4];
     uint32_t read_pos, write_pos;
     unsigned unknown;
 };
@@ -92,6 +97,34 @@ static int display_unpack(zx_handle_t vmo, size_t cap, size_t at, size_t words,
     *out = h;
     return 0;
 }
+// HDI persists layer attributes across DoCmdRequest batches. Decode
+// geometry from the same stable cursor snapshot as the buffer handle.
+static void display_attribute(zx_handle_t vmo,size_t cap,size_t at,unsigned words,
+                              unsigned tag,struct display_batch *b) {
+    uint32_t screen,id,v[5]={0};
+    if (words<6 || display_word(vmo,cap,at+3,&screen) || screen ||
+        display_word(vmo,cap,at+4,&id)) return;
+    unsigned n=words-5;
+    if (tag==68 ? (n!=5 && n!=2) : tag==69 || tag==70 ? n!=4 :
+        tag==71 || tag==72 || tag==73 || tag==78 ? n!=1 : 1) return;
+    for (unsigned j=0;j<n;j++) if (display_word(vmo,cap,at+5+j,v+j)) return;
+    unsigned i=0;
+    while (i<b->plane_count && b->planes[i].id!=id) ++i;
+    if (i==4) return;
+    if (i==b->plane_count) ++b->plane_count;
+    struct fl_plane *p=b->planes+i;
+    p->id=id;
+    p->fields |= 1u<<(tag-68);
+    switch(tag) {
+    case 68: p->opacity=(v[0]&255) ? v[n-1]&255 : 255; break;
+    case 69: memcpy(&p->dest,v,16); break;
+    case 70: memcpy(&p->crop,v,16); break;
+    case 71: p->z=v[0]; break;
+    case 72: p->premul=v[0]&255; break;
+    case 73: p->transform=v[0]; break;
+    case 78: p->blend=v[0]; break;
+    }
+}
 static int display_batch(zx_handle_t vmo, size_t size, unsigned reply, struct display_batch *b) {
     uint64_t cursors[2], end[2];
     if (size < 32 || (size & 3) || size > (16u << 20) ||
@@ -120,8 +153,16 @@ static int display_batch(zx_handle_t vmo, size_t size, unsigned reply, struct di
         if ((!reply && (tag < 64 || tag > 85)) || (reply && (tag < 512 || tag > 535)))
             ++sample.unknown;
         {
+            if (!reply && tag>=68 && tag<=78)
+                display_attribute(vmo,cap,start+i,bytes/4,tag,&sample);
             if (!reply && (tag == 76 || tag == 65) && !sample.inputs++)
                 display_unpack(vmo, cap, start + i, bytes / 4, tag, &sample.input);
+            if (!reply && tag == 77 && bytes == 24 && sample.choices < 4) {
+                unsigned j = sample.choices++;
+                if (display_word(vmo, cap, start+i+4, &sample.choice[j].layer) ||
+                    display_word(vmo, cap, start+i+5, &sample.choice[j].type))
+                    return -4;
+            }
             // Service 1.5 at 0x2a194 initializes result to -1. At
             // 0x2a214 both flags clear skips Commit and runs Validate.
             // Never infer a hardware failure from the default reply alone.
@@ -153,8 +194,14 @@ static int display_batch(zx_handle_t vmo, size_t size, unsigned reply, struct di
                         !display_word(vmo, cap, start+i+7, &sample.changed) &&
                         sample.flush <= 1 && sample.changed <= (bytes/4 - 9)/2 &&
                         !display_word(vmo, cap, start+i+8+sample.changed, &types) &&
-                        types == sample.changed && types * 2 + 9 == bytes/4)
+                        types == sample.changed && types * 2 + 9 == bytes/4) {
                         sample.validated = 1;
+                        sample.choices = types < 4 ? types : 4;
+                        for (unsigned j = 0; j < sample.choices; ++j)
+                            if (display_word(vmo, cap, start+i+8+j, &sample.choice[j].layer) ||
+                                display_word(vmo, cap, start+i+9+types+j, &sample.choice[j].type))
+                                return -4;
+                    }
                 }
             }
             if (tag >= 64 && tag <= 85)

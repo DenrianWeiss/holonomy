@@ -630,8 +630,24 @@ static long vm_impl(long nr, uint64_t *x, unsigned *private_copy, struct vma_lab
         size_t len = (x[1] + 4095) & ~4095UL;
         if (addr > UINTPTR_MAX - len)
             return -22;
-        if (advice == 4 || advice == 8 || advice == 24)
-            return len ? discard_pages(addr, len, advice) : 0;
+        if (advice == 4 || advice == 8 || advice == 24) {
+            static unsigned rom_samples;
+            zx_time_t begin = rom_samples < 16 ? zx_clock_get_monotonic() : 0;
+            long result = len ? discard_pages(addr, len, advice) : 0;
+            // The supervisor's slow-call log omits successful short
+            // restores. Bound these samples and exclude file names and VAs.
+            if (begin && (discard_paths & DISCARD_ROM)) {
+                zx_time_t elapsed = zx_clock_get_monotonic() - begin;
+                ++rom_samples;
+                unsigned pid, uid, gid;
+                guest_ids(&pid, &uid, &gid);
+                char msg[128];
+                snprintf(msg, sizeof msg, "FL_ROM_RESTORE pid=%u bytes=%zu paths=%x us=%ld rc=%ld\n",
+                         pid, len, discard_paths, (long)(elapsed / 1000), result);
+                zx_debug_write(msg, strlen(msg));
+            }
+            return result;
+        }
         if (advice > 3 && advice != 20)
             return -38;
         int rc = len ? mapped_interval(addr, len) : 0;
@@ -644,8 +660,12 @@ static long vm_impl(long nr, uint64_t *x, unsigned *private_copy, struct vma_lab
         unsigned op = advice == 3 ? ZX_VMAR_OP_PREFETCH : ZX_VMAR_OP_DONT_NEED;
         return zx_vmar_op_range(region, op, addr, len, NULL, 0) ? -95 : 0;
     }
-    if (nr == FL_mremap)
+    if (nr == FL_mremap) {
+        discard_revoke(x[0], x[1]);
+        if (x[3] & 2)
+            discard_revoke(x[4], x[2]);
         return move_mapping(x);
+    }
     if (!x[1] || x[1] > arena_capacity)
         return -22;
     size_t size = (x[1] + 4095) & ~4095UL;
@@ -661,6 +681,8 @@ static long vm_impl(long nr, uint64_t *x, unsigned *private_copy, struct vma_lab
             return -13;
         if (vma_reserve(vma_count + 2))
             return -12;
+        if (prot & ZX_VM_PERM_EXECUTE)
+            discard_revoke(addr, size);
         if (zx_vmar_protect(region, switching ? 3u : prot, addr, size))
             return -13;
         code_protection(addr, size, switching);
@@ -1055,7 +1077,7 @@ static long vm_impl(long nr, uint64_t *x, unsigned *private_copy, struct vma_lab
     }
     if (!status && file && (x[3] & 3) == 2 && file->mode >> 12 == 8 && inside(addr, size)) {
         *private_copy = 1;
-        remember_file_copy(v, addr, size, file, x[5]); // consumes v
+        remember_file_copy(v, addr, size, file, x[5], !cow && !(prot & ZX_VM_PERM_EXECUTE)); // consumes v
         return addr;
     }
     if (!status && mapping && (inside(addr, size) || (low && low_range(addr, size)))) {

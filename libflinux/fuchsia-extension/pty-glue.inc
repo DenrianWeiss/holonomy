@@ -102,22 +102,32 @@ static uint32_t pty_zx_signals_for(unsigned r) {
         s |= PTY_ZX_SIG_PRI;
     return s;
 }
+static struct pty_vmo_map *pty_g_map_by_pair(const struct pty_pair *p);
 static void pty_g_signal_pair_events(struct pty_pair *pair) {
-    uint32_t seq1, seq2;
+    // After fork/exec the peer normally has no local fd. Each mapping still
+    // holds both events, including the event on which the remote epoll waits.
+    struct pty_vmo_map *m = pty_g_map_by_pair(pair);
+    if (!m)
+        return;
+    uint32_t seq;
     do {
-        seq1 = atomic_load_explicit(&pair->ready_seq, memory_order_acquire);
-        uint32_t zm = pty_zx_signals_for(atomic_load_explicit(&pair->ready_bits[0], memory_order_relaxed));
-        uint32_t zs = pty_zx_signals_for(atomic_load_explicit(&pair->ready_bits[1], memory_order_relaxed));
-        FOR_OPEN_FD(unsigned, i, 0) {
-            if (!pty_node_is(handles[i].file) || !handles[i].event)
-                continue;
-            struct pty_glue_open *o = (struct pty_glue_open *)(uintptr_t)handles[i].file;
-            if (o->magic != PTY_GLUE_OPEN_MAGIC || o->closed || o->kind > 1 || o->h.pair != pair)
-                continue;
-            zx_object_signal(handles[i].event, PTY_ZX_SIG_ALL, o->h.side == PTY_SIDE_MASTER ? zm : zs);
+        seq = atomic_load_explicit(&pair->ready_seq, memory_order_acquire);
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t bits = atomic_load_explicit(&pair->ready_bits[i], memory_order_relaxed);
+            uint32_t set = pty_zx_signals_for(bits);
+            zx_object_signal(m->ev[i], PTY_ZX_SIG_ALL & ~set, set);
         }
-        seq2 = atomic_load_explicit(&pair->ready_seq, memory_order_acquire);
-    } while (seq1 != seq2);
+    } while (seq != atomic_load_explicit(&pair->ready_seq, memory_order_acquire));
+}
+// Metadata only. Neither terminal bytes nor command arguments are logged.
+static void pty_g_trace(int fd, unsigned side, const char *op, long rc) {
+    static unsigned n;
+    if (n >= 64 || strcmp(guest_domain(), "u:r:hishell_hap:s0"))
+        return;
+    char msg[144];
+    snprintf(msg, sizeof msg, "FL_SHELL_IO tid=%u ms=%ld fd=%d side=%u op=%s rc=%ld n=%u\n",
+             fl_signal_reader(), (long)(zx_clock_get_monotonic()/1000000), fd, side, op, rc, ++n);
+    zx_debug_write(msg, strlen(msg));
 }
 static void pty_g_notify(void *ctx, struct pty_pair *pair) {
     (void)ctx;
@@ -329,8 +339,7 @@ static long pty_g_install_char_fd(struct pty_glue_open *o, unsigned flags, int m
     handles[fd].flags = flags & (3 | 0x800);
     handles[fd].cloexec = !!(flags & 0x80000);
     handles[fd].pos = 0;
-    uint32_t zs = pty_zx_signals_for(pty_core_poll(&o->h));
-    zx_object_signal(ev, PTY_ZX_SIG_ALL, zs);
+    pty_g_signal_pair_events(o->h.pair);
     return fd;
 }
 
@@ -381,6 +390,13 @@ static long pty_g_open_ptmx(const char *path, const struct pty_devpts_mount *mnt
     return pty_g_install_char_fd(o, flags, 3);
 }
 
+static int pty_g_publish_session(struct pty_glue_open *o, int sid, int pgrp) {
+    int rc = pty_core_set_session(&pty_g_core, &o->h, sid, pgrp > 0 ? pgrp : sid);
+    if (rc)
+        fl_session_release_pty(sid, o->map->koid);
+    return rc;
+}
+
 static void pty_g_try_open_ctty(struct pty_glue_open *o, unsigned fd_flags) {
     if ((fd_flags & PTY_LINUX_O_NOCTTY) || o->kind != 1 || !o->h.pair)
         return;
@@ -396,9 +412,9 @@ static void pty_g_try_open_ctty(struct pty_glue_open *o, unsigned fd_flags) {
     ti.tty_dev_no = (unsigned)o->st_rdev;
     ti.tty_name = o->pathbuf;
     ti.f_mode = ((fd_flags & 3) == 1) ? 2u : 1u; // FMODE_READ bit
-    int rc = liblinux_pal_set_control_terminal(&ti, 0);
+    int rc = fl_session_set_pty(&ti, 0, o->map->koid);
     if (rc == 0)
-        pty_core_set_session(&pty_g_core, &o->h, sid, liblinux_pal_get_pgrp(sid) > 0 ? liblinux_pal_get_pgrp(sid) : sid);
+        pty_g_publish_session(o, sid, liblinux_pal_get_pgrp(sid));
 }
 
 static long pty_g_open_slave_at(const char *path, unsigned idx, unsigned inst,
@@ -628,7 +644,11 @@ void pty_close(int fd, const struct file *file) {
     }
     o->closed = 1;
     if (o->map) {
-        pty_core_close(&pty_g_core, &o->h);
+        int sid = 0;
+        pty_g_trace(fd, o->h.side, "close", pty_core_poll(&o->h));
+        pty_core_close_session(&pty_g_core, &o->h, &sid);
+        if (sid > 0)
+            fl_session_release_pty(sid, o->map->koid);
         pty_g_map_unref(o->map);
     }
     o->magic = 0;
@@ -740,8 +760,7 @@ static int pty_g_wait_cb(void *v, uint64_t timeout_ns, int side, int for_write) 
     struct pty_g_io_ctx *c = v;
     (void)side;
     // Refresh pair-side event signals immediately before sleeping on them.
-    uint32_t zs = pty_zx_signals_for(pty_core_poll(&c->h));
-    zx_object_signal(c->pinned_ev, PTY_ZX_SIG_ALL, zs);
+    pty_g_signal_pair_events(c->h.pair);
 
     uint32_t wf = for_write ? (PTY_ZX_SIG_WRITE | PTY_ZX_SIG_HUP | PTY_ZX_SIG_ERR)
                             : (PTY_ZX_SIG_READ | PTY_ZX_SIG_HUP | PTY_ZX_SIG_ERR);
@@ -771,46 +790,6 @@ static int pty_g_wait_cb(void *v, uint64_t timeout_ns, int side, int for_write) 
     return -PTY_EIO;
 }
 
-static long pty_g_drain_output(struct pty_glue_open *o, int fd) {
-    zx_handle_t pinned = 0, sig_ev = 0;
-    if (zx_handle_duplicate(o->map->ev[0], ZX_RIGHT_SAME_RIGHTS, &pinned))
-        return -PTY_EIO;
-    if (fl_poll_begin(0, 0, 0, &sig_ev)) {
-        zx_handle_close(pinned);
-        return -PTY_ENOMEM;
-    }
-    zx_handle_t ev_snap = handles[fd].event;
-    const struct file *file = &o->node;
-    struct pty_handle hh = o->h;
-    long rc = 0;
-    for (;;) {
-        if (pty_core_outq(&hh) <= 0)
-            break;
-        zx_wait_item_t items[2] = {
-            {pinned, PTY_ZX_SIG_READ | PTY_ZX_SIG_HUP, 0},
-            {sig_ev, ZX_USER_SIGNAL_0, 0},
-        };
-        guest_wait_unlock();
-        int zrc = zx_object_wait_many(items, 2, zx_deadline_after(1000000000LL));
-        guest_wait_lock();
-        if (handles[fd].file != file || handles[fd].event != ev_snap) {
-            rc = -PTY_EBADF;
-            break;
-        }
-        if (fl_poll_interrupted()) {
-            rc = -PTY_EINTR;
-            break;
-        }
-        if (zrc != 0 && zrc != ZX_ERR_TIMED_OUT && zrc != ZX_ERR_SHOULD_WAIT) {
-            rc = -PTY_EIO;
-            break;
-        }
-    }
-    rc = (long)fl_poll_end(rc);
-    zx_handle_close(pinned);
-    return rc;
-}
-
 static long pty_g_read(struct pty_glue_open *o, int fd, uintptr_t dst, size_t count) {
     if (o->open_flags & PTY_LINUX_O_PATH)
         return -PTY_EBADF;
@@ -830,11 +809,13 @@ static long pty_g_read(struct pty_glue_open *o, int fd, uintptr_t dst, size_t co
         free(buf);
         return rc;
     }
+    pty_g_trace(fd, ctx.h.side, "read-start", nb);
     long r = pty_core_read(&pty_g_core, &ctx.h, buf, count ? cap : 0, nb,
                            pty_g_now, NULL, pty_g_wait_cb, &ctx);
     r = pty_g_io_end(&ctx, r);
     if (r > 0 && copyout((long)dst, buf, (size_t)r) < 0)
         r = -PTY_EFAULT;
+    pty_g_trace(fd, ctx.h.side, "read", r);
     free(buf);
     return r;
 }
@@ -862,9 +843,10 @@ static long pty_g_write(struct pty_glue_open *o, int fd, uintptr_t src, size_t c
         free(buf);
         return rc;
     }
-    long r = pty_core_write(&pty_g_core, &ctx.h, buf, count, nb,
+    long r = pty_core_write(&pty_g_core, &ctx.h, buf, count ? cap : 0, nb,
                             pty_g_now, NULL, pty_g_wait_cb, &ctx);
     r = pty_g_io_end(&ctx, r);
+    pty_g_trace(fd, ctx.h.side, "write", r);
     free(buf);
     return r;
 }
@@ -955,15 +937,14 @@ static long pty_g_tiocsctty_pal(struct pty_glue_open *o, int fd, int steal) {
     ti.tty_name = o->pathbuf;
     ti.tty_sid = o->h.pair ? o->h.pair->session_sid : 0;
     ti.f_mode = ((handles[description((unsigned)fd)].flags & 3u) == 1u) ? 2u : 1u;
-    int rc = liblinux_pal_set_control_terminal(&ti, steal);
+    int rc = fl_session_set_pty(&ti, steal, o->map->koid);
     if (rc)
         return rc;
     int psid = liblinux_pal_get_sid();
     int pgrp = psid > 0 ? liblinux_pal_get_pgrp(psid) : 0;
     if (psid <= 0)
         psid = sid;
-    pty_core_set_session(&pty_g_core, &o->h, psid, pgrp > 0 ? pgrp : psid);
-    return 0;
+    return pty_g_publish_session(o, psid, pgrp);
 }
 
 static long pty_g_tiocspgrp_pal(struct pty_glue_open *o, uint64_t argp) {
@@ -984,8 +965,7 @@ static long pty_g_tiocspgrp_pal(struct pty_glue_open *o, uint64_t argp) {
         int prc = liblinux_pal_set_pgrp(sid, pgid);
         if (prc)
             return prc;
-        pty_core_set_session(&pty_g_core, &o->h, sid, pgid);
-        return 0;
+        return pty_g_publish_session(o, sid, pgid);
     }
     struct pty_ioctl_arg a;
     memset(&a, 0, sizeof a);
@@ -1014,7 +994,6 @@ static long pty_g_ioctl(struct pty_glue_open *o, int fd, unsigned long cmd, uint
         guest_mount_capable()
     };
     long rc = 0;
-    int drain = 0;
     int out_kind = 0; // 1:tios 2:tios2 3:termio 4:ws 5:val 6:uval 7:pgrp 8:sid
 
     switch (cmd) {
@@ -1036,36 +1015,18 @@ static long pty_g_ioctl(struct pty_glue_open *o, int fd, unsigned long cmd, uint
 
     // Pointer inputs read before core call.
     case PTY_IOC_TCSETS:
-        if (pty_g_cp_in(&a.tios, argp, sizeof a.tios)) return -PTY_EFAULT;
-        break;
     case PTY_IOC_TCSETSW:
-        drain = 1;
-        if (pty_g_cp_in(&a.tios, argp, sizeof a.tios)) return -PTY_EFAULT;
-        break;
     case PTY_IOC_TCSETSF:
-        drain = 1;
         if (pty_g_cp_in(&a.tios, argp, sizeof a.tios)) return -PTY_EFAULT;
         break;
     case PTY_IOC_TCSETS2:
-        if (pty_g_cp_in(&a.tios2, argp, sizeof a.tios2)) return -PTY_EFAULT;
-        break;
     case PTY_IOC_TCSETSW2:
-        drain = 1;
-        if (pty_g_cp_in(&a.tios2, argp, sizeof a.tios2)) return -PTY_EFAULT;
-        break;
     case PTY_IOC_TCSETSF2:
-        drain = 1;
         if (pty_g_cp_in(&a.tios2, argp, sizeof a.tios2)) return -PTY_EFAULT;
         break;
     case PTY_IOC_TCSETA:
-        if (pty_g_cp_in(&a.termio, argp, sizeof a.termio)) return -PTY_EFAULT;
-        break;
     case PTY_IOC_TCSETAW:
-        drain = 1;
-        if (pty_g_cp_in(&a.termio, argp, sizeof a.termio)) return -PTY_EFAULT;
-        break;
     case PTY_IOC_TCSETAF:
-        drain = 1;
         if (pty_g_cp_in(&a.termio, argp, sizeof a.termio)) return -PTY_EFAULT;
         break;
     case PTY_IOC_TIOCSWINSZ:
@@ -1131,11 +1092,9 @@ static long pty_g_ioctl(struct pty_glue_open *o, int fd, unsigned long cmd, uint
         return -PTY_ENOTTY;
     }
 
-    if (drain) {
-        rc = pty_g_drain_output(o, fd);
-        if (rc)
-            return rc;
-    }
+    // Writes deliver directly to the peer receive ring under the same
+    // pair lock as termios updates. TCSETSW/F must not wait for the peer
+    // application to read data already delivered to its line discipline.
     rc = pty_core_ioctl(&pty_g_core, &o->h, cmd, &a, &caller);
     if (rc)
         return rc;
@@ -1327,8 +1286,8 @@ int pty_poll(int fd, struct fl_pollfd *p, struct fl_poll_source *s) {
     }
 
     unsigned r = pty_core_poll(&o->h);
-    uint32_t zs = pty_zx_signals_for(r);
-    zx_object_signal(handles[fd].event, PTY_ZX_SIG_ALL, zs);
+    // Only publishers update the shared events. A poll snapshot may already
+    // be stale if the other process wrote after pty_core_poll().
     s->handle = handles[fd].event;
     s->read = PTY_ZX_SIG_READ;
     s->write = PTY_ZX_SIG_WRITE;
@@ -1336,6 +1295,8 @@ int pty_poll(int fd, struct fl_pollfd *p, struct fl_poll_source *s) {
     s->error = PTY_ZX_SIG_ERR;
     s->priority = PTY_ZX_SIG_PRI;
     p->revents = (uint16_t)(r & ((unsigned)p->events | PTY_POLLHUP | PTY_POLLERR));
+    if (p->revents & (PTY_POLLIN | PTY_POLLHUP | PTY_POLLERR))
+        pty_g_trace(fd, o->h.side, "poll", p->revents);
     return 0;
 }
 

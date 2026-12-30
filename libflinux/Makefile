@@ -140,6 +140,11 @@ out/directory-profile.h: force-directory-profile | out
 out/ui-flame.h: force-integrated-display | out
 	@printf '#define FL_UI_FLAME $(if $(filter 1,$(FL_UI_FLAME)),1,0)\n' > $@.tmp; \
 	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+out/host-display.h: force-integrated-display | out
+	@case "$(or $(FL_PANEL_BOOT_HZ),60)" in 30|60|120) ;; *) echo "Unsupported FL_PANEL_BOOT_HZ"; exit 1;; esac
+	@printf '#define FL_PANEL_BOOT_HZ $(or $(FL_PANEL_BOOT_HZ),60)\n#define FL_HOST_DISPLAY $(if $(filter 1,$(FL_HOST_DISPLAY)),1,0)\n#define FL_ONLINE_SCANOUT $(if $(filter 1,$(FL_ONLINE_SCANOUT)),1,0)\n#define FL_DPU_VIRTUAL_V740 $(if $(filter 1,$(FL_DPU_VIRTUAL_V740)),1,0)\n' > $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+out/runner-iz out/fl-integrated-iz-install: out/host-display.h display/host-frame.h display/host-damage.h
 out/integrated-display.h: force-integrated-display | out
 	@case "$(or $(QEMU_MODE),1920x1080)" in 2560x1440) mode=1;; 1920x1080) mode=2;; 1024x600) mode=0;; *) echo "Unsupported QEMU_MODE"; exit 1;; esac; \
 	printf '#define FL_GUIDE_DISPLAY %s\n' "$$mode" > $@.tmp; \
@@ -187,7 +192,8 @@ RUNTIME := $(foreach dir,$(RUNTIME_DIRS),$(wildcard $(dir)/*.[chS] $(dir)/*.inc)
     out/runtime/lib/ld.so.1 out/linux-bsearch.o out/libsepol.a $(PORT_LIBS) Makefile
 CONFIG := out/directory-profile.h out/integrated-display.h out/ui-flame.h out/volume-layout.h
 TRACE_FLAGS := -DFL_TRACE_PORT_ENABLED -Wl,--wrap=zx_debug_write
-RUNNER_ENTRY = -DFL_BOARD_DEVICES fuchsia-extension/init.c $(BOARD_DRIVER_INPUTS) \
+RUNNER_ENTRY = $(if $(filter out/runner-iz,$@),-include out/host-display.h) \
+    -DFL_BOARD_DEVICES fuchsia-extension/init.c $(BOARD_DRIVER_INPUTS) \
     -DFL_TEE_SIM tee-sim/client.c tee-sim/agent.c $(IZ_CLIENT) $(TRACE_FLAGS) \
     fuchsia-extension/trace-port.c $(foreach h,$(CONFIG),-include $(h)) -DFL_QOS_ROUTING \
     -DFL_NVE nve-driver/nve.c -DFL_CORE_IMAGES fuchsia-extension/volume-rpc.c
@@ -221,7 +227,8 @@ out/fl-integrated-iz-install: OBSERVE = 1800
 out/fl-integrated-install: OBSERVE = 1200
 out/fl-integrated: OBSERVE = 300
 $(IMAGES): $(INTEGRATED_SRC) $(VOLUMES) out/runner-core out/libdh-lnxbase.so.1
-	$(FCLANG) $(VIRTGPU_FLAGS) $(FLAGS) $(LAUNCH_TEE) -include out/integrated-display.h \
+	$(FCLANG) $(VIRTGPU_FLAGS) $(FLAGS) $(LAUNCH_TEE) \
+	    $(if $(filter out/fl-integrated-iz-install,$@),-include out/host-display.h) -include out/integrated-display.h \
 	    -DFL_OBSERVE=$(OBSERVE) -include out/volume-layout.h -DFL_CORE_LAUNCH $(TRACE_FLAGS) \
 	    -DFL_VOLUME_SERVER -ffunction-sections -fdata-sections -Wl,--gc-sections $(INTEGRATED_SRC) \
 	    out/linux-bsearch.o out/libdh-lnxbase.so.1 -nodefaultlibs -o $@ -lc -ldl -lzircon

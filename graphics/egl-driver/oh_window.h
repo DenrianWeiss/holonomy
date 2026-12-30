@@ -531,6 +531,15 @@ fl_oh_bind_window(_EGLSurface *surf)
 }
 #undef OH_STEP
 
+#ifdef FL_OH_SLOTS
+extern void driSwapBeginOH(void *);
+extern void driSwapResolveOH(bool);
+#ifdef __OHOS__
+extern unsigned driSwapResolveSlotOH(int);
+#endif
+extern void driSwapPublishOH(int, unsigned, unsigned, unsigned, bool);
+#endif
+
 static EGLBoolean
 oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint count)
 {
@@ -544,7 +553,7 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    static unsigned swaps;
    const unsigned frame = __atomic_add_fetch(&swaps, 1, __ATOMIC_RELAXED);
    const bool sample = frame && frame <= 4096 && !(frame & (frame - 1));
-   char trace[128];
+   char trace[192];
    if (sample) {
       snprintf(trace, sizeof trace, "swap n=%u width=%d height=%d", frame,
                surf->Width, surf->Height);
@@ -571,19 +580,22 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    const bool measure = sample || frame <= 2048;
    int64_t draw_start = measure ? oh_monotonic_ns() : 0;
    int diff = state->detect;
+   unsigned token = 0;
 #endif
 #ifdef FL_OH_SMALL_DAMAGE
-   // Keep the history of large transfers for GPU reuse. Forward a small
-   // producer rectangle only when a complete age-one raster is retained.
-   if (changed.count == 1 && !state->detect &&
-       (int64_t)changed.boxes[0].w * changed.boxes[0].h <= 32768 &&
-       surf->Width % 16 == 0) {
-      struct oh_box b = changed.boxes[0];
+#ifdef FL_OH_SLOTS
+   driSwapBeginOH(d->dri_drawable);
+#endif
+   // Read a bounded union, but expose only the original damage to the
+   // consumer. Holes in the union are never copied to the retained raster.
+   struct oh_box b = oh_read_bounds(&changed);
+   if (b.w && !state->detect && surf->Width % 16 == 0) {
       int rect[] = {b.x, surf->Height - b.y - b.h, b.w, b.h};
       driSwapBuffersWithDamage(d->dri_drawable, 1, rect);
    } else
 #endif
       driSwapBuffers(d->dri_drawable);
+#ifndef FL_OH_SLOTS
    changed = state->staged;
    state->detect = 0;
    state->staged.count = 0;
@@ -595,15 +607,24 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    // No new buffer age is valid until this swap actually reaches the consumer.
    const bool retained = d->oh_frame_ready;
    d->oh_frame_ready = false;
+#else
+   const bool retained = true;
+#endif
    OHNativeWindowBuffer *slot = NULL;
    OH_NativeBuffer *buffer = NULL;
    int fence = -1;
    // A producer may reset usage between frames without changing context.
-   if (!oh_writable(w))
+   if (!oh_writable(w)) {
+#ifdef FL_OH_SLOTS
+      driSwapResolveOH(false);
+      d->oh_frame_ready = false;
+#endif
       return _eglError(EGL_BAD_NATIVE_WINDOW, "NativeWindow usage");
+   }
    OH_TRACE_ONCE("request begin");
 #ifdef FL_EGL_BOOT_TRACE
    int64_t start = measure ? oh_monotonic_ns() : 0;
+   int64_t resolve_ns = 0;
 #endif
    int rc = oh.request(w, &slot, &fence);
 #ifdef FL_EGL_BOOT_TRACE
@@ -615,6 +636,10 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
       OH_TRACE_ONCE(msg);
       if (fence >= 0)
          close(fence);
+#ifdef FL_OH_SLOTS
+      driSwapResolveOH(false);
+      d->oh_frame_ready = false;
+#endif
       return _eglError(EGL_BAD_ALLOC, "request NativeWindow buffer");
    }
    const char *stage = "EGL wait failed";
@@ -641,6 +666,33 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
       oh.unmap(buffer);
       goto abort;
    }
+#ifdef FL_OH_SLOTS
+#ifdef FL_EGL_BOOT_TRACE
+   int64_t resolve_start = measure ? oh_monotonic_ns() : 0;
+#endif
+#ifdef __OHOS__
+   if (width == 1920 && height == 1080 && h->stride == 7680 && !opaque && !dst_bgra &&
+       !(h->usage & (1ULL << 11)))
+#ifdef FL_EGL_BOOT_TRACE
+      token =
+#endif
+      driSwapResolveSlotOH(h->fd);
+   else
+#endif
+      driSwapResolveOH(true);
+#ifdef FL_EGL_BOOT_TRACE
+   resolve_ns = measure ? oh_monotonic_ns() - resolve_start : 0;
+#endif
+   changed = state->staged;
+   state->detect = 0;
+   state->staged.count = 0;
+   if (!d->oh_frame_ready || !d->swrast_device_buffer) {
+      oh.unmap(buffer);
+      stage = "EGL resolve failed";
+      goto abort;
+   }
+   d->oh_frame_ready = false;
+#endif
    const bool src_bgra = util_format_linear(d->visual) == PIPE_FORMAT_B8G8R8A8_UNORM;
 #ifdef FL_EGL_BOOT_TRACE
    // Bound the diagnostic window. A sparse grid can miss a small icon.
@@ -702,7 +754,7 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
       snprintf(trace, sizeof trace, "damage n=%u seq=%u rects=%d copy=%llu total=%d diff=%d draw_us=%lld tid=%d",
                frame, seq, changed.count > 0 ? changed.count : 0, (unsigned long long)pixels, width * height,
                diff, draw_start < 0 || start < draw_start ? -1LL :
-               (long long)((start - draw_start) / 1000), (int)gettid());
+               (long long)((start - draw_start + resolve_ns) / 1000), (int)gettid());
       oh_trace(trace);
    }
 #endif
@@ -712,6 +764,10 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    stage = "EGL unmap failed";
    if ((rc = oh.unmap(buffer)))
       goto abort;
+#ifdef FL_OH_SLOTS
+   if (!opaque && !(h->usage & (1ULL << 11)))
+      driSwapPublishOH(h->fd, width, height, stride, dst_bgra);
+#endif
    stage = "EGL flush failed";
    // Consumers see only this frame's changes, not repairs to an older slot.
    struct Rect dirty[32];
@@ -728,10 +784,10 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
 #ifdef FL_EGL_BOOT_TRACE
    if (measure) {
       int64_t done = oh_monotonic_ns();
-      snprintf(trace, sizeof trace, "pipe n=%u end=%lld req=%lld fence=%lld copy=%lld flush=%lld",
+      snprintf(trace, sizeof trace, "pipe n=%u end=%lld req=%lld fence=%lld copy=%lld flush=%lld token=%u resolve=%lld",
                frame, (long long)(done/1000), (long long)((requested-start)/1000),
-               (long long)((ready-requested)/1000), (long long)((copied-ready)/1000),
-               (long long)((done-copied)/1000));
+               (long long)((ready-requested)/1000), (long long)((copied-ready-resolve_ns)/1000),
+               (long long)((done-copied)/1000), token, (long long)(resolve_ns/1000));
       oh_trace(trace);
    }
    if (sample) {
@@ -745,6 +801,10 @@ oh_swap_damage(_EGLDisplay *disp, _EGLSurface *surf, const EGLint *rects, EGLint
    OH_TRACE_ONCE("flush ok");
    return EGL_TRUE;
 abort:
+#ifdef FL_OH_SLOTS
+   driSwapResolveOH(false);
+   d->oh_frame_ready = false;
+#endif
    {
       int cancelled = oh.abort(w, slot);
       char failure[96];

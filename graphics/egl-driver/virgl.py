@@ -14,7 +14,7 @@ def install_virgl(root, rs_only, zlib=False):
 
     # Refresh old generated vtest patches as a unit when the wire ABI changes.
     vtest = Path('src/gallium/winsys/virgl/vtest')
-    if 'targets1' not in (root/vtest/'virgl_vtest_socket.c').read_text():
+    if 'oh_defer.h' not in (root/vtest/'virgl_vtest_winsys.c').read_text():
         for name in ('virgl_vtest_socket.c', 'virgl_vtest_winsys.h', 'virgl_vtest_winsys.c'):
             (root/vtest/name).write_bytes((Path('mesa3d')/vtest/name).read_bytes())
 
@@ -46,7 +46,21 @@ def install_virgl(root, rs_only, zlib=False):
          close(fd);
       }
       fl_virgl_trace(screen ? "virtio_gpu ready" : "virtio_gpu unavailable");''')
-    patch(sw, '   const char *drivers[] = {', '''   if (FL_VIRGL_RS_ONLY && !sw_vk) {
+    # The generated tree can already contain the r119 RS selection block.
+    helpers = root/'src'/sw
+    body = helpers.read_text()
+    marker = '   const char *drivers[] = {'
+    begin = body.find('   if (FL_VIRGL_RS_ONLY && !sw_vk) {')
+    if begin < 0:
+        begin = body.index(marker)
+    body = body[:begin] + """   if (FL_VIRGL_RS_ONLY && !sw_vk) {
+#if !defined(GALLIUM_SOFTPIPE)
+      // The broker enforces the caller's actual label and owns each
+      // renderer's dedicated connection. Do not silently switch drivers.
+      struct pipe_screen *gpu = sw_screen_create_named(winsys, config, "virpipe");
+      fl_virgl_trace(gpu ? "virgl-only ready" : "virgl-only unavailable");
+      return gpu;
+#else
       if (fl_is_first_rs_screen()) {
          struct pipe_screen *rs = sw_screen_create_named(winsys, config, "virpipe");
          fl_virgl_trace(rs ? "render_service virpipe ready" :
@@ -55,8 +69,11 @@ def install_virgl(root, rs_only, zlib=False):
             return rs;
       }
       return sw_screen_create_named(winsys, config, "softpipe");
+#endif
    }
-   const char *drivers[] = {''')
+""" + body[body.index(marker):]
+    if body != helpers.read_text():
+        helpers.write_text(body)
 
     # The regular virgl DRM winsys has no flush_frontbuffer callback.
     # Keep the existing fence wait and use the pipe driver's texture transfer
@@ -103,12 +120,22 @@ def install_virgl(root, rs_only, zlib=False):
       fl_virgl_trace("virpipe connected protocol=0");
       return 0;
    }''')
+    caps = root / 'src' / sock
+    bands_name = r'"fl-rs-sparse-v0\0targets1\0blocks1\0bands1"'
+    if bands_name in caps.read_text():
+        caps.write_text(caps.read_text().replace(bands_name, bands_name[:-1] + r'\0move1"'))
+    prior_name = r'"fl-rs-sparse-v0\0targets1\0blocks1"'
+    if prior_name in caps.read_text():
+        caps.write_text(caps.read_text().replace(prior_name, r'"fl-rs-sparse-v0\0targets1\0blocks1\0bands1\0move1"'))
+    old_name = r'"fl-rs-sparse-v0\0targets1"'
+    if old_name in caps.read_text():
+        caps.write_text(caps.read_text().replace(old_name, r'"fl-rs-sparse-v0\0targets1\0blocks1\0bands1\0move1"'))
     marker = '   buf[VTEST_CMD_LEN] = strlen(cmdline) + 1;'
     patch(sock, marker, marker + r'''
 #if FL_VTEST_SPARSE
    if (!strcmp(cmdline, "fl-rs-sparse-v0")) {
       /* Keep the legacy client name intact for servers without slots. */
-      static const char name[] = "fl-rs-sparse-v0\0targets1";
+      static const char name[] = "fl-rs-sparse-v0\0targets1\0blocks1\0bands1\0move1";
       memcpy(cmdline, name, sizeof name);
       buf[VTEST_CMD_LEN] = sizeof name;
    }
@@ -169,6 +196,14 @@ def install_virgl(root, rs_only, zlib=False):
    void *oh_base;
    uint32_t oh_bytes, oh_offset, oh_stride;
    bool oh_uploaded;''')
+    for name in ('oh_slots.h','oh_publish.h','oh_defer.h'):
+        (root/'src'/name).write_bytes(Path(__file__).with_name(name).read_bytes())
+    patch(ws[:-1]+'h', 'struct virgl_vtest_winsys {', '''#include "oh_slots.h"
+struct virgl_vtest_winsys {''')
+    patch(ws[:-1]+'h', '   struct virgl_winsys base;', '''   struct virgl_winsys base;
+   struct fl_slots slots;''')
+    patch(ws[:-1]+'h', '   uint32_t bind;', '''   unsigned oh_published;
+   uint32_t bind;''')
     header = Path(__file__).with_name('oh_vtest_import.h')
     (root/'src'/header.name).write_bytes(header.read_bytes())
     marker = 'static int virgl_vtest_winsys_submit_cmd(struct virgl_winsys *vws,'
@@ -240,6 +275,8 @@ def install_virgl(root, rs_only, zlib=False):
     patch(sock, marker, '#if FL_VTEST_LZ4\n#include "oh_vtest_lz4.h"\n#endif\n' + marker)
     marker = '   if (proc_name)'
     patch(sock, marker, '#if FL_VTEST_LZ4\n   pthread_once(&fl_codec_once, fl_load_codec);\n   if (fl_compress) proc_name = FL_VTEST_SPARSE ? "fl-rs-sparse-v0" : FL_VTEST_DUPLEX ? "fl-rs-duplex-v0" : FL_VTEST_DELTA ? "fl-rs-delta-v0" : "fl-rs-lz4-v0";\n#endif\n' + marker)
+    blocks = Path(__file__).with_name('oh_vtest_blocks.h')
+    (root/'src'/blocks.name).write_bytes(blocks.read_bytes())
     codec = Path(__file__).with_name('oh_vtest_zlib.h')
     (root/'src'/codec.name).write_bytes(codec.read_bytes())
     patch(sock, '   const char *proc_name = util_get_process_name();',
@@ -420,6 +457,34 @@ bool fl_inline_present(struct pipe_screen *ps, struct pipe_resource *tex)
       drisw_copy_to_front(ctx->st->pipe, drawable, ptex, nrects,''')
     patch(ws, '#include "virgl_vtest_winsys.h"', '#include "virgl_vtest_winsys.h"\n#include "oh_virgl.h"')
 
+    patch(ws, 'static void virgl_vtest_flush_frontbuffer(', '''#include "oh_publish.h"
+#include "oh_defer.h"
+
+static void virgl_vtest_flush_frontbuffer(''')
+    patch(ws, '   if (!res->dt)\n      return;', '''   if (!res->dt)
+      return;
+   if (FL_VTEST_SPARSE && winsys_drawable_handle &&
+       fl_deferred.drawable == winsys_drawable_handle && !fl_deferred.res &&
+       !vtws->protocol_version && !layer && !level) {
+      virgl_vtest_resource_reference(vws, &fl_deferred.res, res);
+      fl_deferred.vws = vws;
+      fl_deferred.crop = sub_box != NULL;
+      if (sub_box)
+         fl_deferred.box = *sub_box;
+      return;
+   }''')
+    patch(ws, '   if (virgl_vtest_transfer_get_internal(vws, res, &box, res->stride, 0,', '''   FL_VTEST_GUARD(vtws);
+   if (virgl_vtest_transfer_get_internal(vws, res, &box, res->stride, 0,''')
+    patch(ws, '                                    !!sub_box, sub_box);', '''                                    !!sub_box, sub_box);
+   if (FL_VTEST_SPARSE && vtws->fl_copy_source == res->res_handle) {
+      fl_pending.stream = vtws;
+      fl_pending.serial = vtws->fl_reads;
+   }''')
+    patch(ws, '   virgl_resource_cache_flush(&vtws->cache);', '''   for (unsigned i = 0; i < 4; ++i)
+      if (vtws->slots.entries[i].texture)
+         virgl_vtest_resource_reference(vws, &vtws->slots.entries[i].texture, NULL);
+   virgl_resource_cache_flush(&vtws->cache);''')
+
     # Any draw can write a bound framebuffer, even if its handle does not
     # occur in this batch. Serialize lifetime and mutation with the wire.
     patch(sock, '   vws->fl_idle = 0;', '''   vws->fl_idle = 0;
@@ -437,6 +502,39 @@ bool fl_inline_present(struct pipe_screen *ps, struct pipe_resource *tex)
        virgl_block_write(vws->sock_fd, buf, 4 * buf_len) != (int)(4 * buf_len))
       return -EIO;''')
 
+    patch(ws[:-1]+'h', '   struct fl_slots slots;', '''   struct fl_slots slots;
+   uint64_t fl_io_key;
+   uint32_t fl_io_resource, fl_io_mode, fl_io_token;''')
+    # Keep command 39 and the matching GET adjacent even on short writes.
+    # The server responds with a token (possibly zero), then the GET payload.
+    patch(sock, '''   cmd[10] = data_size;
+   virgl_block_write(vws->sock_fd, &vtest_hdr, sizeof(vtest_hdr));
+   virgl_block_write(vws->sock_fd, &cmd, sizeof(cmd));''', '''   cmd[10] = data_size;
+   uint32_t packet[6 + VTEST_HDR_SIZE + VCMD_TRANSFER_HDR_SIZE];
+   unsigned prefix = 0;
+#if FL_VTEST_SPARSE
+   if (vcmd == VCMD_TRANSFER_GET && !vws->protocol_version &&
+       vws->fl_io_key && vws->fl_io_resource == handle) {
+      packet[0] = 4;
+      packet[1] = 39;
+      packet[2] = handle;
+      packet[3] = (uint32_t)vws->fl_io_key;
+      packet[4] = vws->fl_io_key >> 32;
+      packet[5] = vws->fl_io_mode;
+      vws->fl_io_key = 0;
+      prefix = 6;
+   }
+#endif
+   memcpy(packet + prefix, vtest_hdr, sizeof vtest_hdr);
+   memcpy(packet + prefix + VTEST_HDR_SIZE, cmd, sizeof cmd);
+   int bytes = (prefix + VTEST_HDR_SIZE + VCMD_TRANSFER_HDR_SIZE) * 4;
+   if (virgl_block_write(vws->sock_fd, packet, bytes) != bytes)
+      return -EIO;
+#if FL_VTEST_SPARSE
+   if (prefix && virgl_block_read(vws->sock_fd, &vws->fl_io_token, 4) != 4)
+      return -EIO;
+#endif''')
+
     # Inline v0 GET has no backing-store offset. A packed read avoids
     # transferring pitch padding and crossing the last destination row.
     marker = '   virgl_vtest_send_transfer_get(vtws, res->res_handle,'
@@ -444,7 +542,7 @@ bool fl_inline_present(struct pipe_screen *ps, struct pipe_resource *tex)
        !level && !box->z && box->depth == 1 && box->width > 0 && box->height > 0 &&
        box->x >= 0 && box->y >= 0 && (uint64_t)box->x + box->width <= res->width &&
        (uint64_t)box->y + box->height <= res->height &&
-       (uint64_t)box->width * box->height <= 32768 &&
+       (uint64_t)box->width * box->height <= 131072 &&
        (res->format == PIPE_FORMAT_B8G8R8A8_UNORM || res->format == PIPE_FORMAT_R8G8B8A8_UNORM) &&
        stride == 4 * res->width && (box->width != res->width || box->height != res->height)) {
       unsigned pitch = 4 * box->width, bytes = pitch * box->height;
@@ -478,3 +576,42 @@ bool fl_inline_present(struct pipe_screen *ps, struct pipe_resource *tex)
       }
    }
 ''' + marker)
+
+    # A vtest renderer owns all resources on one Unix stream. EOF or an
+    # invalid descriptor permanently loses every context on that screen.
+    # This is reset notification, independent of robust buffer access.
+    drv = 'gallium/drivers/virgl/'
+    patch(drv+'virgl_winsys.h', '   int (*get_fd)(struct virgl_winsys *vws);',
+          '''   bool (*context_lost)(struct virgl_winsys *vws);
+   int (*get_fd)(struct virgl_winsys *vws);''')
+    patch(drv+'virgl_screen.c', '   caps->npot_textures = true;', '''   caps->device_reset_status_query = vscreen->vws->context_lost != NULL;
+   caps->npot_textures = true;''')
+    marker = 'struct pipe_context *virgl_context_create(struct pipe_screen *pscreen,'
+    patch(drv+'virgl_context.c', marker, '''static enum pipe_reset_status
+fl_virgl_reset_status(struct pipe_context *ctx)
+{
+   struct virgl_winsys *ws = virgl_screen(ctx->screen)->vws;
+   return ws->context_lost(ws) ? PIPE_UNKNOWN_CONTEXT_RESET : PIPE_NO_RESET;
+}
+
+''' + marker)
+    patch(drv+'virgl_context.c', '   vctx->base.destroy = virgl_context_destroy;', '''   if (rs->vws->context_lost)
+      vctx->base.get_device_reset_status = fl_virgl_reset_status;
+   vctx->base.destroy = virgl_context_destroy;''')
+    win = 'gallium/winsys/virgl/vtest/virgl_vtest_winsys.c'
+    marker = 'static int virgl_vtest_get_caps(struct virgl_winsys *vws,'
+    patch(win, marker, '''#include <poll.h>
+static bool
+fl_vtest_context_lost(struct virgl_winsys *ws)
+{
+   int fd = virgl_vtest_winsys(ws)->sock_fd;
+   struct pollfd f = { .fd = fd, .events = POLLIN };
+   return fd < 0 || (poll(&f, 1, 0) > 0 &&
+                     (f.revents & (POLLHUP | POLLERR | POLLNVAL)));
+}
+
+''' + marker)
+    patch(win, '   vtws->base.get_caps = virgl_vtest_get_caps;', '''   vtws->base.context_lost = fl_vtest_context_lost;
+   vtws->base.get_caps = virgl_vtest_get_caps;''')
+    from glyph import install_glyph
+    install_glyph(patch, root)

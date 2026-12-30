@@ -133,6 +133,18 @@ static long panel_attr_io(const struct file *f, unsigned fd, long nr, uint64_t *
             if (rc)
                 return rc;
             lead = description(fd);
+#if FL_HOST_DISPLAY
+            // Sample real delivery to the HDI reader. Each stamp is the
+            // committed panel tick, not the scheduled deadline.
+            static _Atomic unsigned reads;
+            unsigned sample = atomic_fetch_add_explicit(&reads,1,memory_order_relaxed);
+            if (sample < 64 || !(sample % 16)) {
+                char line[120];
+                int len = snprintf(line,sizeof line,"FL_HDI_TICK n=%u stamp=%ld read=%ld hz=%u\n",
+                        sample,(long)(stamp/1000),(long)(zx_clock_get_monotonic()/1000),fb_refresh_hz(guest_fb));
+                zx_debug_write(line,len);
+            }
+#endif
         }
         n = snprintf(buf, sizeof buf, "%s%lld\n", wait ? "VSYNC=" : "", (long long)stamp);
     } else if (!strcmp(key, "vsync_enable") || !strcmp(key, "dfr_target_frame_rate")) {

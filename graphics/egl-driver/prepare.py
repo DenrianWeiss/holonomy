@@ -7,6 +7,15 @@ if root not in (Path('out/egl-src'), Path('out/egl-virgl-src')):
     raise ValueError('expected a private build path')
 if root.is_symlink() or root.resolve() == Path('mesa3d').resolve():
     raise ValueError('expected an independent source tree')
+# Keep the software-window DRI loader (drisw) for the virgl vtest winsys.
+# Its presence does not select or link either CPU rasterizer.
+edit_root = root / 'meson.build'
+meson = edit_root.read_text()
+original = 'with_gallium_swrast = with_gallium_softpipe or with_gallium_llvmpipe'
+if original + '\n' in meson:
+    edit_root.write_text(meson.replace(original + '\n', original + ' or with_gallium_virgl\n'))
+elif original + ' or with_gallium_virgl\n' not in meson:
+    raise ValueError('unexpected Gallium DRI selection')
 for api in (1, 2):
     name = 'GLESv1_CM' if api == 1 else 'GLESv2'
     file = root / f'src/mapi/es{api}api/meson.build'
@@ -56,7 +65,7 @@ dri = 'drivers/dri2/'
 dest = root / 'src/egl' / dri / 'oh_window.h'
 content = Path(__file__).with_name('oh_window.h').read_bytes()
 if len(sys.argv)>2 and sys.argv[2] == 'virgl-rs-sparse':
-    content = b'#define FL_OH_SMALL_DAMAGE 1\n' + content
+    content = b'#define FL_OH_SMALL_DAMAGE 1\n#define FL_OH_SLOTS 1\n' + content
 if not dest.exists() or dest.read_bytes() != content:
     dest.write_bytes(content)
 edit(dri + 'egl_dri2.h', 'char *swrast_device_buffer;', 'char *swrast_device_buffer;\n   bool oh_frame_ready;')
@@ -184,3 +193,28 @@ edit(sp+'sp_texture.c', '      map = winsys->displaytarget_map(winsys, spr->dt, 
          oh_reset_map_error(&softpipe_screen(pipe->screen)->reset_epoch, errno);
       else
          errno = saved_errno;''')
+
+# Translate only reviewed ESSL input on older ES contexts. Keep the API
+# source and the fallback source unchanged. Recompile paths use this same
+# point and the cache key always belongs to the actual compiler input.
+glsl = '../compiler/glsl/'
+(root/'src/egl'/glsl/'oh_shader_compat.h').write_bytes(Path(__file__).with_name('oh_shader_compat.h').read_bytes())
+edit(glsl+'glsl_parser_extras.cpp', '#include "util/mesa-blake3.h"',
+     '#include "util/mesa-blake3.h"\n#include "oh_shader_compat.h"')
+marker = '   /* Note this will be true for shaders the have #include inside comments'
+edit(glsl+'glsl_parser_extras.cpp', marker, '''   char adapted[2048];
+   blake3_hash adapted_hash;
+   if (_mesa_is_gles(ctx) && ctx->Version >= 30 && ctx->Version < 32 &&
+       (shader->Stage == MESA_SHADER_VERTEX || shader->Stage == MESA_SHADER_FRAGMENT) &&
+       !strncmp(source, "#version 320 es", 15)) {
+      // Mesa's disk shader replacement may retain the original digest.
+      _mesa_blake3_compute(source, strlen(source), adapted_hash);
+      if (oh_text_shader(source, adapted_hash, shader->Stage == MESA_SHADER_FRAGMENT,
+                         ctx->Extensions.ARB_blend_func_extended, adapted, sizeof adapted)) {
+         source = adapted;
+         _mesa_blake3_compute(source, strlen(source), adapted_hash);
+         source_blake3 = adapted_hash;
+      }
+   }
+
+''' + marker)

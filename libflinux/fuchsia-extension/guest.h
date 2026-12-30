@@ -11,7 +11,7 @@ struct file {
     size_t size;
     unsigned mode;
 };
-enum guest_mount_kind { GM_BIND = 0, GM_TMPFS = 1, GM_CGROUP = 2, GM_EXT4 = 3 };
+enum guest_mount_kind { GM_BIND = 0, GM_TMPFS = 1, GM_CGROUP = 2, GM_EXT4 = 3, GM_SHAREFS = 4 };
 extern const struct file *files;
 extern size_t file_count;
 int map_guest_files(void);

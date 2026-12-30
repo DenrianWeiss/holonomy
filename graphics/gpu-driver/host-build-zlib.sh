@@ -31,6 +31,9 @@ apply_patch_once() {
         git -C "$src" apply "$here/$1"
     fi
 }
+if [ "$suffix" = sparse ] && git -C "$src" apply --reverse --check "$here/host-compare.patch" 2>/dev/null; then
+    git -C "$src" apply --reverse "$here/host-compare.patch"
+fi
 apply_patch_once host-metal.patch
 if [ "$suffix" = sparse ] && git -C "$src" apply --reverse --check "$here/host-targets.patch" 2>/dev/null; then
     :
@@ -59,6 +62,10 @@ if [ "$suffix" = lz4 ]; then apply_patch_once host-lz4.patch; fi
 if [ "$suffix" = sparse ] && ! git -C "$src" apply --reverse --check "$here/host-targets.patch" 2>/dev/null; then
     apply_patch_once host-readback.patch
     apply_patch_once host-targets.patch
+fi
+if [ "$suffix" = sparse ]; then
+    cp "$here/host-compare.h" "$src/vtest/"
+    apply_patch_once host-compare.patch
 fi
 meson setup "build-$suffix" "$src" --prefix="$work/runtime-$suffix" --libdir=lib \
     -Dplatforms=egl -Dvtest=true --wrap-mode=nodownload

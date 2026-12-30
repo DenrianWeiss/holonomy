@@ -33,6 +33,8 @@ struct header {
 _Static_assert(sizeof(struct entry) == 536, "wrong guest file ABI");
 static struct tree early, system_root, *active;
 static struct file virt_fstab;
+static uint32_t install_grace_ms;
+uint32_t fl_board_install_grace(void) { return install_grace_ms; }
 const struct file *files;
 size_t file_count;
 #include "../virtio-block/package-shards.h"
@@ -211,6 +213,12 @@ int map_guest_files(void) {
     if (rc != -2 && (rc || size != 1 || zx_vmo_read(guest_bootfs, &version, offset, 1) ||
                      attach_virt_board(&system_root, version)))
         return -1;
+    if (!rc) {
+        rc = locate("data/qemu-install.bin", &offset, &size);
+        if (rc != -2 && (rc || size != sizeof install_grace_ms ||
+            zx_vmo_read(guest_bootfs,&install_grace_ms,offset,size) || install_grace_ms > 180000))
+            return -1;
+    }
     // Only the QEMU harness provisions this board configuration. Keep
     // the OTA index and its mapped pages immutable, including on fork.
     rc = locate("data/virt-fstab.KirinX90", &offset, &size);

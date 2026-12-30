@@ -1,5 +1,6 @@
-"""Validate AArch64 identities and imports of the standalone software driver."""
+"""Validate AArch64 identities, DRI frontends and chosen Gallium backends."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -28,14 +29,25 @@ for name, expected in exports.items():
         raise ValueError('probe must link to the standalone implementation')
     if name.endswith('_impl.so') and 'libgallium_dri.so' not in imports:
         raise ValueError(f'{name} missing Gallium dependency')
-    if name == 'libgallium_dri.so' and b'softpipe\0' not in path.read_bytes():
+    if name == 'libgallium_dri.so' and not base.name.startswith('egl-virgl') and b'softpipe\0' not in path.read_bytes():
         raise ValueError('missing softpipe renderer')
     if name == 'libgallium_dri.so' and base.name.startswith('egl-virgl'):
         payload = path.read_bytes()
         symbols = subprocess.check_output([tools/'llvm-nm', path], text=True)
         local = {s.split()[-1] for s in symbols.splitlines() if s.strip()}
         required = {'virgl_vtest_winsys_wrap', 'virgl_drm_screen_create',
-                    'virtio_gpu_driver_descriptor', 'softpipe_create_screen'}
+                    'virtio_gpu_driver_descriptor', 'drisw_init_screen',
+                    'drisw_swap_buffers', 'drisw_flush_frontbuffer'}
+        # refresh.py can recheck an existing driver outside its build environment.
+        gpu_only = 'softpipe_create_screen' not in local
+        if 'FL_VIRGL_ONLY' in os.environ and gpu_only != (os.environ['FL_VIRGL_ONLY'] == '1'):
+            raise ValueError('unexpected Gallium backend selection')
+        if gpu_only:
+            cpu = {s for s in local if s.startswith(('softpipe_', 'llvmpipe_'))}
+            if cpu or b'fallback=softpipe' in payload:
+                raise ValueError('unexpected CPU rasterizer or fallback')
+        else:
+            required.add('softpipe_create_screen')
         if required - local:
             raise ValueError(f'missing Gallium entry points: {sorted(required-local)}')
         rs = '-rs-' in base.name
@@ -53,7 +65,8 @@ for name, expected in exports.items():
             raise ValueError('wrong sparse protocol tag')
         compressed = sparse or cache or delta or lz4 or '-zlib' in base.name
         duplex = sparse or cache or delta or lz4 or '-zlib2-' in base.name
-        if rs != (b'render_service virpipe ready' in payload):
+        marker = b'virgl-only ready' if gpu_only else b'render_service virpipe ready'
+        if rs != (marker in payload):
             raise ValueError('wrong RenderService selection policy')
         if not rs and any(s not in payload for s in (b'VTEST_SOCKET_NAME', b'/dev/dri/renderD128')):
             raise ValueError('missing explicit vtest or DRM transport')
@@ -62,7 +75,8 @@ for name, expected in exports.items():
             raise ValueError('missing vtest upload codec')
         if compressed != (expected_tag in payload and 'uncompress' in local):
             raise ValueError('wrong vtest readback framing')
-        print('PASS Gallium softpipe, virtio_gpu, virpipe', 'RS-only', rs, 'zlib', compressed)
+        print('PASS Gallium drisw, virtio_gpu, virpipe', 'softpipe', not gpu_only,
+              'RS-only', rs and not gpu_only, 'zlib', compressed)
     if name.startswith('lib') and re.findall(r'SONAME.*?\[(.*?)\]', elf) != [path.resolve().name]:
         raise ValueError(f'missing SONAME for {name}')
     if expected:

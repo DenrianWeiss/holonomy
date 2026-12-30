@@ -11,6 +11,7 @@
 struct sessions {
     _Atomic uint64_t member[FL_PID_LIMIT];   // session and process group
     _Atomic uint64_t terminal[FL_PID_LIMIT]; // device and foreground process group
+    _Atomic uint64_t tty_object[FL_PID_LIMIT]; // PTY VMO koid or legacy device key
     _Atomic unsigned next, serial, next_binder;
     _Atomic uint64_t available[(FL_PID_LIMIT + 63) / 64];
     _Atomic unsigned refs[FL_PID_LIMIT], generation[FL_PID_LIMIT];
@@ -177,6 +178,7 @@ int fl_session_reap(int pid, unsigned generation) {
         !atomic_compare_exchange_strong(&sessions->parent[pid], &owner, 0))
         return -3;
     uint64_t tty = atomic_exchange(&sessions->terminal[pid], 0);
+    sessions->tty_object[pid] = 0;
     if (tty)
         drop_ref((unsigned)tty);
     drop_member(atomic_exchange(&sessions->member[pid], 0));
@@ -222,7 +224,7 @@ int liblinux_pal_get_pgid(void) {
     return rc ? rc : group;
 }
 
-int liblinux_pal_set_control_terminal(struct tty_info *info, int preempt) {
+static int set_terminal(struct tty_info *info, int preempt, uint64_t key) {
     if (!info || !info->tty_name || !info->tty_dev_no || (unsigned)preempt > 1)
         return -22;
     int sid = liblinux_pal_get_sid();
@@ -230,16 +232,51 @@ int liblinux_pal_set_control_terminal(struct tty_info *info, int preempt) {
     if (sid <= 0 || sid != self || !(info->f_mode & 1) ||
         (info->tty_sid && info->tty_sid != sid))
         return -1;
-    // The Huawei caller holds tty_lock for the device.
-    for (int i = 1; i < FL_PID_LIMIT; i++)
-        if (i != sid && sessions->terminal[i] >> 32 == info->tty_dev_no)
-            return -1;
+    // Reserve the session before checking other owners. Two concurrent
+    // claims of the same object cannot both pass the scan.
     uint64_t old = 0;
+    if (!atomic_compare_exchange_strong(&sessions->tty_object[sid], &old, key))
+        return old == key && sessions->terminal[sid] >> 32 == info->tty_dev_no ? 0 : -1;
+    for (int i = 1; i < FL_PID_LIMIT; i++) {
+        if (i != sid && sessions->tty_object[i] == key) {
+            sessions->tty_object[sid] = 0;
+            return -1;
+        }
+    }
     atomic_fetch_add(&sessions->refs[sid], 1);
-    if (atomic_compare_exchange_strong(&sessions->terminal[sid], &old, pair(info->tty_dev_no, sid)))
-        return 0;
+    sessions->terminal[sid] = pair(info->tty_dev_no, sid);
+    return 0;
+}
+#define TTY_DEVICE_KEY (UINT64_C(1) << 63)
+int liblinux_pal_set_control_terminal(struct tty_info *info, int preempt) {
+    return info ? set_terminal(info, preempt, TTY_DEVICE_KEY | info->tty_dev_no) : -22;
+}
+int fl_session_set_pty(struct tty_info *info, int preempt, zx_koid_t koid) {
+    if (!koid || (koid & TTY_DEVICE_KEY))
+        return -22;
+    return set_terminal(info, preempt, koid);
+}
+void fl_session_release_pty(int sid, zx_koid_t koid) {
+    if (!sessions || !valid(sid) || !koid || (koid & TTY_DEVICE_KEY))
+        return;
+    // Pin the SID across a concurrent leader reap. Otherwise a reused
+    // SID could publish a different terminal between the two exchanges.
+    unsigned refs = sessions->refs[sid];
+    do {
+        if (!refs)
+            return;
+    } while (!atomic_compare_exchange_weak(&sessions->refs[sid], &refs, refs + 1));
+    uint64_t old = koid;
+    if (!atomic_compare_exchange_strong(&sessions->tty_object[sid], &old, TTY_DEVICE_KEY)) {
+        drop_ref(sid);
+        return;
+    }
+    uint64_t tty = atomic_exchange(&sessions->terminal[sid], 0);
+    old = TTY_DEVICE_KEY;
+    atomic_compare_exchange_strong(&sessions->tty_object[sid], &old, 0);
+    if (tty)
+        drop_ref((unsigned)tty);
     drop_ref(sid);
-    return old >> 32 == info->tty_dev_no ? 0 : -1;
 }
 int liblinux_pal_get_control_terminal_devno(unsigned *devno) {
     int sid = liblinux_pal_get_sid();

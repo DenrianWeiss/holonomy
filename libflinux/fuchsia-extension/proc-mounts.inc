@@ -377,6 +377,7 @@ static void pm_show(struct pm_stream *s, const struct proc_mount_open *o) {
                 "/dev/block/by-name/secure_storage" : pm_relative(m->source, o->root);
             unsigned id = m->parent ? 0x10000u + i * 0x10000u + j : 16 + i;
             enum pm_fs mfs = m->mount_kind == GM_EXT4 ? PM_EXT4 :
+                m->mount_kind == GM_SHAREFS ? PM_SHAREFS :
                 (cg_fs_magic(m->target) ? PM_CGROUP : pm_device(m->source));
             pm_row(s, id, parent, mfs, source ? source : "/", target, m->group, m->unbindable,
                    m->mount_flags);

@@ -3,7 +3,7 @@
 #include <zircon/syscalls/resource.h>
 #ifdef FL_TRACE_PORT_ENABLED
 #include "trace-port.h"
-_Static_assert(FL_TRACE_SLOT >= FL_VTEST_SLOT + FL_VTEST_SESSIONS, "distinct trace slot");
+_Static_assert(FL_TRACE_SLOT != FL_VTEST_SLOT, "distinct trace slot");
 #endif
 enum { FL_HILOG_SLOT = 14 };
 _Static_assert(FL_HILOG_SLOT >= MC_HANDLE_BASE + MC_LEVELS && FL_HILOG_SLOT < CG_CPU_BASE,

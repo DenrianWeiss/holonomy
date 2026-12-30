@@ -23,5 +23,6 @@ case ${FL_VTEST_ZLIB:-0} in
     3) server=build-lz4/vtest/virgl_test_server ;;
     2) server=build-zlib2/vtest/virgl_test_server ;;
 esac
+if [ "${FL_HOST_DISPLAY:-0}" = 1 ]; then server=build-iosurface/vtest/virgl_test_server; fi
 [ -x "$server" ] || { echo "Missing $server. Build the selected vtest version first" >&2; exit 1; }
 exec "$server" --no-loop-or-fork --use-gles --use-egl-surfaceless --socket-path "$1"

@@ -525,7 +525,7 @@ static void hilog_hdm_emit(const struct hilog_event *ev, const uint8_t *pkt, siz
     uint32_t dom0 = ev->domain;
     unsigned *budget = (dom0 == 0x0d0014b1u || dom0 == 0x14b1u) ? &count_b1 : &count_a0;
     unsigned cap = budget == &count_b1 ? 64u : 192u;
-    if (*budget >= cap || ev->header >= size)
+    if (ev->header >= size || size < 4)
         return;
     uint32_t dom = ev->domain;
     if (dom == 0x14a0u)
@@ -547,6 +547,33 @@ static void hilog_hdm_emit(const struct hilog_event *ev, const uint8_t *pkt, siz
     unsigned module = 0, fmt_off = 0;
     size_t a = hilog_hdm_uint(pay, pn, &module);
     size_t b = a ? hilog_hdm_uint(pay + a, pn - a, &fmt_off) : 0;
+    // The current HDM dictionary only needs the format offset to
+    // identify a rule. Never include its argument payload in this trace.
+    if (b && module == 0xd8f045e1u && dom == 0x0d0014a0u && ev->level <= 4 &&
+        !hilog_vdi_find_fmt(fmt_off)) {
+        static _Atomic unsigned seen[1024];
+        if (fmt_off >= 0x35a8au)
+            return;
+        unsigned word = fmt_off + 1;
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned index = ((word * 2654435761u >> 22) + i) & 1023u;
+            unsigned empty = 0;
+            if (atomic_compare_exchange_strong(&seen[index], &empty, word)) {
+                char line[128];
+                int len = snprintf(line, sizeof line,
+                    "FL_HDM_RULE pid=%u tid=%u lvl=%u mod=%x off=%x\n",
+                    ev->pid, ev->tid, (unsigned)ev->level, module, fmt_off);
+                if (len > 0 && (size_t)len < sizeof line)
+                    zx_debug_write(line, (size_t)len);
+                break;
+            }
+            if (empty == word)
+                break;
+        }
+        return;
+    }
+    if (*budget >= cap)
+        return;
     const char *fmt = (b && module == 0xd8f045e1u) ? hilog_vdi_find_fmt(fmt_off) : NULL;
     char hexbuf[2 * 32 + 1];
     size_t hx = 0;
@@ -1172,6 +1199,53 @@ static void arkweb_observe(const struct datagram *packet, size_t size,
 static int hilog_select(const struct datagram *packet, size_t size, struct hilog_event *event) {
     struct hilog_config cfg = hilog_sender_config();
     const char *context = guest_domain();
+    if (!strcmp(context, "u:r:hishell_hap:s0")) {
+        // Never copy terminal content, command arguments, or paths into diagnostics.
+        static const char *const marks[] = {
+            "terminateSelf", "onWinCountChange", "open_failed", "Failed to spawn command",
+            "NEW_PTY command spawn success", "getpwuid_r failed", "terminal_init", "create HiShell",
+            "create OpenEuler", "create_terminal", "on_surface", "addDefaultTab", "getImageInstall",
+            "Permission denied", "No such file", "exit app", "registerFont failed",
+            "close window", "onDestroy", "onWindowStageDestroy", "onBackground", "onForeground",
+            "HiShellFsUtil", "onSessionStatus", "show err msg", "Failed to create",
+            "onPrepareToTerminate", "openpty", "ptmx", "onCreate", "onWindowStageCreate",
+            "pty_read before draw", "pty_read after draw", "EventLoop polling error",
+            "Error reading from PTY", "Error writing to PTY", "pty exited",
+            "will not callback for close_tab", "shell instance exit", "deleteTabFuc",
+            "channel token event", "x_component_id!", "UiEventLoop creat successful",
+            "CallbackCall will call close_tab", "set_controlling_terminal res err",
+            "Failed to set nonblocking mode", "No foreground process group",
+            "Failed to send SIGWINCH", "SIGWINCH sent to process group", "pty on_resize err"
+        };
+        static unsigned counts[sizeof marks / sizeof *marks];
+        for (unsigned i = 0; i < sizeof marks / sizeof *marks; ++i) {
+            if (counts[i] >= 8 || !hilog_bytes_have((const uint8_t *)packet->data, size, marks[i]))
+                continue;
+            char msg[144];
+            snprintf(msg, sizeof msg, "FL_SHELL_STAGE pid=%u ms=%ld n=%u kind=%s\n",
+                     packet->pid, (long)(zx_clock_get_monotonic()/1000000), ++counts[i], marks[i]);
+            zx_debug_write(msg, strlen(msg));
+            break;
+        }
+    }
+    if (!strcmp(context, "u:r:foundation:s0") || !strcmp(context, "u:r:sceneboard_hap:s0")) {
+        static const char *const life[] = {
+            "foreground timeout", "Foreground timeout", "foregroundTimeout", "ForegroundTimeout",
+            "FirstFrame", "first frame", "firstFrame", "LOAD_TIMEOUT", "FOREGROUND_TIMEOUT",
+            "window timeout", "window freeze", "WindowTimeout", "load timeout", "LoadTimeout",
+            "terminateAbility", "TerminateAbility", "TerminateUIAbility", "CloseSession", "closeSession"
+        };
+        static unsigned counts[sizeof life / sizeof *life];
+        for (unsigned i = 0; i < sizeof life / sizeof *life; ++i) {
+            if (counts[i] >= 32 || !hilog_bytes_have((const uint8_t *)packet->data, size, life[i]))
+                continue;
+            char line[128];
+            snprintf(line, sizeof line, "FL_ABILITY_STAGE pid=%u ms=%ld kind=%s n=%u\n", packet->pid,
+                     (long)(zx_clock_get_monotonic()/1000000), life[i], ++counts[i]);
+            zx_debug_write(line, strlen(line));
+            break;
+        }
+    }
     if (!strcmp(context, "u:r:foundation:s0") || !strcmp(context, "u:r:nwebspawn:s0")) {
         static const char *const tokens[] = {
             "StartRenderProcess", "startRenderProcess", "spawn new render", "renderRecord",

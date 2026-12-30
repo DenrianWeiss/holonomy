@@ -69,7 +69,7 @@ def rebuild(work, *, interactive=False):
     return driver
 
 
-def refresh(data, driver):
+def refresh(data, driver, *, linear_panel=None):
     records, _, _ = read_index(data)
     result = bytearray(data)
     index = {name: i for i, name in enumerate(records)}
@@ -92,6 +92,23 @@ def refresh(data, driver):
         entry.pack_into(result, header.size + index[name]*entry.size, name, *expected[name])
         result.extend(payload)
         print(library, len(payload), sha256(payload).hexdigest())
+    if linear_panel is not None:
+        # Our virtual scanout accepts one precomposed RGBA plane. Request
+        # client composition before the DPU receives a non-linear cmdlist.
+        import sys
+        sys.path.insert(0, str(here.parent/'update-loader'))
+        from index_io import chunks
+        name = b'/system/etc/param/graphic.para'
+        pos, size, mode, ranges = records[name]
+        original = b''.join(chunks(linear_panel, data, pos, size, ranges))
+        key = b'persist.rosen.hardwarecomposer.enabled'
+        if any(line.split(b'=',1)[0].strip() == key for line in original.splitlines()):
+            raise ValueError('Explicit hardware composer setting already present')
+        payload = original.rstrip(b'\n') + b'\n' + key + b'=0\n'
+        result.extend(bytes(-len(result) % 4096))
+        expected[name] = (len(result), len(payload), mode, 0)
+        entry.pack_into(result, header.size + index[name]*entry.size, name, *expected[name])
+        result.extend(payload)
     actual, end, _ = read_index(result)
     if actual != expected or data[end:] != result[end:len(data)]:
         raise ValueError('unexpected changes to the original index or payload')
@@ -110,6 +127,8 @@ def main():
                         help='use an independently built OHOS driver directory')
     parser.add_argument('--interactive', action='store_true',
                         help='omit diagnostic per-fragment and texture counters')
+    parser.add_argument('--linear-panel', action='store_true',
+                        help='request single-plane composition for the virtual display')
     args = parser.parse_args()
     if args.target.exists() or args.target.is_symlink():
         parser.error('choose a new output directory')
@@ -120,7 +139,8 @@ def main():
             import os
             sdk = Path(os.environ.get('OH', '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native'))
             subprocess.run(['python3', '-B', here/'check.py', sdk/'llvm/bin', driver], check=True)
-        data = refresh((args.source/'harmony.root').read_bytes(), driver)
+        data = refresh((args.source/'harmony.root').read_bytes(), driver,
+                       linear_panel=args.source if args.linear_panel else None)
         run = work/'run'
         run.mkdir()
         (run/'harmony.root').write_bytes(data)

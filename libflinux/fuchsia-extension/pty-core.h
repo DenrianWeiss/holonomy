@@ -330,6 +330,7 @@ int pty_core_inherit_ref(struct pty_core *core, const struct pty_handle *src,
                          struct pty_handle *out);
 // Decrement open description reference. Idempotence is managed by caller open state.
 int pty_core_close(struct pty_core *core, struct pty_handle *h);
+int pty_core_close_session(struct pty_core *core, struct pty_handle *h, int *released_sid);
 
 // Path lookup and devpts mounts.
 int pty_core_path_lookup(struct pty_core *core, const char *path,
@@ -353,14 +354,13 @@ long pty_core_write(struct pty_core *core, const struct pty_handle *h, const voi
                     int nonblock, pty_now_fn now_fn, void *now_ctx,
                     pty_wait_fn wait_fn, void *wait_ctx);
 
-// Poll bits (Linux PTY_POLL*), FIONREAD/TIOCOUTQ queries.
+// Poll bits (Linux PTY_POLL*), FIONREAD queries.
 unsigned pty_core_poll(const struct pty_handle *h);
 int pty_core_inq(const struct pty_handle *h);
-int pty_core_outq(const struct pty_handle *h);
 
 long pty_core_ioctl(struct pty_core *core, const struct pty_handle *h, unsigned long cmd,
                     struct pty_ioctl_arg *arg, const struct pty_caller *caller);
-void pty_core_set_session(struct pty_core *core, const struct pty_handle *h, int sid, int pgrp);
+int pty_core_set_session(struct pty_core *core, const struct pty_handle *h, int sid, int pgrp);
 void pty_core_set_pktstatus(struct pty_core *core, const struct pty_handle *h, unsigned bits);
 void pty_core_hangup(struct pty_core *core, const struct pty_handle *h);
 

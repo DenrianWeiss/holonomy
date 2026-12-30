@@ -955,6 +955,12 @@ int pty_core_inherit_ref(struct pty_core *core, const struct pty_handle *src,
 }
 
 int pty_core_close(struct pty_core *core, struct pty_handle *h) {
+    return pty_core_close_session(core, h, NULL);
+}
+
+int pty_core_close_session(struct pty_core *core, struct pty_handle *h, int *released_sid) {
+    if (released_sid)
+        *released_sid = 0;
     if (!core || !h || !h->pair)
         return -PTY_EINVAL;
     struct pty_handle hh = *h;
@@ -968,6 +974,8 @@ int pty_core_close(struct pty_core *core, struct pty_handle *h) {
         if (p->master_refs > 0)
             p->master_refs--;
         if (p->master_refs == 0 && !p->master_closed) {
+            if (released_sid)
+                *released_sid = p->session_sid;
             p->master_closed = 1;
             p->node_visible = 0;
             p->slave_hungup = 1;
@@ -1005,18 +1013,25 @@ int pty_core_close(struct pty_core *core, struct pty_handle *h) {
     return 0;
 }
 
-void pty_core_set_session(struct pty_core *core, const struct pty_handle *h, int sid, int pgrp) {
+int pty_core_set_session(struct pty_core *core, const struct pty_handle *h, int sid, int pgrp) {
     if (!core || !h || !h->pair)
-        return;
+        return -PTY_EINVAL;
     struct pty_pair *p = pair_call_begin(h, 1);
     if (!p)
-        return;
+        return -PTY_EIO;
+    // A concurrent last master close may have run after PAL reservation.
+    if (p->master_closed || (p->session_sid && p->session_sid != sid)) {
+        spin_release(&p->lock);
+        pair_call_end(core, p);
+        return -PTY_ENOTTY;
+    }
     p->session_sid = sid;
     p->fg_pgid = pgrp > 0 ? pgrp : sid;
     publish_ready_locked(p);
     spin_release(&p->lock);
     notify_pair(core, p);
     pair_call_end(core, p);
+    return 0;
 }
 
 // Parse helpers for mount options.
@@ -1662,19 +1677,6 @@ int pty_core_inq(const struct pty_handle *h) {
     return v;
 }
 
-int pty_core_outq(const struct pty_handle *h) {
-    if (!h || !h->pair)
-        return -PTY_EINVAL;
-    struct pty_handle hh = *h;
-    struct pty_pair *p = pair_call_begin(&hh, 1);
-    if (!p)
-        return -PTY_EIO;
-    int v = h->side == PTY_SIDE_MASTER ? (int)p->in_count : (int)p->out_count;
-    spin_release(&p->lock);
-    pair_call_end(NULL, p);
-    return v;
-}
-
 // ==================== Ioctl implementation ====================
 
 static void set_termios_locked(struct pty_pair *p, struct pty_termios nt, int flush) {
@@ -1969,8 +1971,7 @@ long pty_core_ioctl(struct pty_core *core, const struct pty_handle *h, unsigned 
     case PTY_IOC_TCSBRK:
         if (arg->val == 0)
             rc = send_break_locked(p, &sl);
-        else
-            break;
+        break;
     case PTY_IOC_TCSBRKP:
         rc = send_break_locked(p, &sl);
         break;
@@ -2001,7 +2002,9 @@ long pty_core_ioctl(struct pty_core *core, const struct pty_handle *h, unsigned 
         break;
     }
     case PTY_IOC_TIOCOUTQ:
-        arg->val = h->side == PTY_SIDE_MASTER ? (int)p->in_count : (int)p->out_count;
+        // Linux N_TTY reports the driver's private transmit backlog.
+        // PTYs transfer directly to the peer receive ring (see FIONREAD).
+        arg->val = 0;
         break;
     case PTY_IOC_TIOCGSOFTCAR:
         arg->val = (p->tios.c_cflag & PTY_CLOCAL) ? 1 : 0;

@@ -160,6 +160,8 @@ struct hub_wsfile {
     char label[256];
 };
 // 0 published, negative errno otherwise. Caller retains its own VMO handle.
+// dest present creates an atomic hard link, NULL queries by VMO. Returns nlink or -errno.
+int hub_wsfile_inode(const char *path, zx_handle_t vmo, const char *dest, struct hub_wsfile *info);
 int hub_wsfile_publish(const char *path, zx_handle_t vmo, const struct hub_wsfile *info);
 // 1 found (caller owns *vmo duplicate handle), 0 not found or transport failure.
 int hub_wsfile_read(const char *, struct hub_wsfile *, zx_handle_t *); // 0 or negative errno

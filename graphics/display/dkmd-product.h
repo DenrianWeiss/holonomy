@@ -34,6 +34,7 @@ _Static_assert(sizeof(struct fl_dpu_product) == 896 &&
                offsetof(struct fl_dpu_product, drv_feature) == 56 &&
                offsetof(struct fl_dpu_product, fps_count) == 336 &&
                offsetof(struct fl_dpu_product, scene_count) == 568 &&
+               offsetof(struct fl_dpu_product, compose_policy) == 600 &&
                offsetof(struct fl_dpu_product, porch) == 752 &&
                offsetof(struct fl_dpu_product, legacy_porch) == 828 &&
                offsetof(struct fl_dpu_product, primary) == 852 &&
@@ -54,6 +55,13 @@ static inline int fl_dpu_primary(struct fl_dpu_product *p, uint32_t w, uint32_t 
     // Real dpu_connector.c uses DEFAULT_OPR_MASK when DTS omits opr_policy and
     // dpu_fb_get_product_config passes pinfo->opr_policy into product_config.
     p->opr_policy = UINT64_MAX;
+#if FL_HOST_DISPLAY && FL_ONLINE_SCANOUT
+    // PhyDevice::GetComposePolicy reads byte 600. Zero keeps the VDI's
+    // client-only default. Allow online validation with client fallback.
+    // Mixed and offline paths would require additional composition support.
+    enum { CLIENT_ONLY = 1u << 0, ALL_ONLINE = 1u << 2 };
+    p->compose_policy = CLIENT_ONLY | ALL_ONLINE;
+#endif
     // dkmd_panel_set_dsc_param reports the pass-through dimensions with IFBC off.
     p->dsc[0] = w;
     p->dsc[1] = h;

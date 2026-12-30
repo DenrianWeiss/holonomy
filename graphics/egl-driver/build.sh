@@ -18,6 +18,14 @@ elif (( $# )); then
     echo "Usage: $0 [--virgl|--virgl-rs|--virgl-rs-zlib|--virgl-rs-zlib2|--virgl-rs-lz4|--virgl-rs-delta|--virgl-rs-duplex|--virgl-rs-sparse]" >&2
     exit 2
 fi
+case ${FL_VIRGL_ONLY:-0} in
+    0) ;;
+    1)
+        [[ $variant == virgl* ]] || { echo "FL_VIRGL_ONLY requires a virgl variant" >&2; exit 2; }
+        drivers=virgl
+        ;;
+    *) echo "FL_VIRGL_ONLY must be 0 or 1" >&2; exit 2;;
+esac
 OH=${OH:-/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native}
 export PATH="$PWD/out/mesa-venv/bin:$PATH"
 prefix="$PWD/${base}-sdk"

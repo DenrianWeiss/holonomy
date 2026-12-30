@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <zlib.h>
 #include <time.h>
+#if FL_VTEST_SPARSE
+#include "oh_vtest_blocks.h"
+#endif
 
 static inline uint64_t fl_wire_us(void)
 {
@@ -69,10 +72,16 @@ fl_read_payload(struct virgl_vtest_winsys *vws, void *dst, uint32_t size, uint32
    uint8_t *base = vws->fl_previous;
    uint32_t base_size = vws->fl_previous_size;
 #if FL_VTEST_SPARSE
+   bool bands = frame && (count & FL_BAND_TAG);
+   bool blocks = frame && (count & FL_BLOCK_TAG);
+   if (bands && (!delta || blocks || (count & (FL_BAND_TAG-1)) < 24))
+      return -EPROTO;
+   if (blocks && (!delta || !(count & (FL_BLOCK_TAG-1))))
+      return -EPROTO;
    if (frame) {
       unsigned slot = count >> 29;
       bool recent = (count & 0x10000000u) != 0;
-      count &= 0x0fffffffu;
+      count &= FL_BAND_TAG - 1;
       if (count >= size || (recent && (!slot || !delta)))
          return -EPROTO;
       if (slot) {
@@ -129,6 +138,72 @@ fl_read_payload(struct virgl_vtest_winsys *vws, void *dst, uint32_t size, uint32
    }
    if (count > INT32_MAX || count > compressBound(size))
       return -EPROTO;
+#if FL_VTEST_LZ4 && FL_VTEST_SPARSE && FL_VTEST_DELTA
+   if (bands) {
+      // Retire a horizontal slice while the host and virtio deliver the
+      // next one. Keep the original predictor for cross-target references.
+      uint32_t headers[6];
+      unsigned pos = sizeof headers, len = size / 6, capacity = 0;
+      vws->fl_previous_size = 0;
+      if (virgl_block_read(fd, headers, sizeof headers) != sizeof headers)
+         return -EIO;
+      for (unsigned i = 0; i < 6; ++i) {
+         unsigned n = headers[i] & (FL_MOVE_TAG-1);
+         if ((headers[i] & FL_MOVE_TAG) &&
+             (!(headers[i] >> 31) || len != FL_MOVE_SIZE || n < FL_MOVE_PREFIX))
+            return -EPROTO;
+         if (n > count - pos || n > len ||
+             ((headers[i] >> 31) && (!n || n == len))) return -EPROTO;
+         pos += n;
+         if (n < len && n > capacity) capacity = n;
+      }
+      if (pos != count) return -EPROTO;
+      void *packet = capacity ? fl_temp_get(vws, 0, capacity) : NULL;
+      if (capacity && !packet) return -ENOMEM;
+      int status = 0;
+      uint64_t decoding = 0;
+      for (unsigned i = 0; i < 6; ++i) {
+         unsigned n = headers[i] & (FL_MOVE_TAG-1);
+         uint8_t *out = (uint8_t *)dst + i * len;
+         const uint8_t *ref = base + i * len;
+         uint8_t *history = vws->fl_previous + i * len;
+         if (n && virgl_block_read(fd, n == len ? out : packet, n) != (int)n) {
+            status = -EIO;
+            break;
+         }
+         uint64_t begin = fl_wire_us();
+         if (!n) memcpy(out, ref, len);
+         else if (n != len) {
+            unsigned prefix = headers[i] & FL_MOVE_TAG ? FL_MOVE_PREFIX : 0;
+            if (prefix) {
+               if (fl_move_apply(history,ref,packet)) { status = -EPROTO; break; }
+               ref = history;
+            }
+            if (prefix && n == prefix) {
+               memcpy(out,history,len);
+               decoding += fl_wire_us() - begin;
+               continue;
+            }
+            int got = fl_decompress((char *)packet+prefix, (char *)out, n-prefix, len);
+            if (headers[i] >> 31) {
+               if (got <= 0 || fl_unpack_blocks(out, got, history, ref, len))
+                  status = -EPROTO;
+            } else if (got != (int)len) status = -EPROTO;
+         }
+         if (status) break;
+         if (!(headers[i] >> 31) && (n || history != ref))
+            memcpy(history, out, len);
+         decoding += fl_wire_us() - begin;
+      }
+      if (packet) fl_temp_put(vws, 0, packet);
+      if (status) return status;
+      // Preserve the existing trace definition: rx + decode = elapsed.
+      *received = fl_wire_us() - decoding;
+      vws->fl_previous_size = size;
+      *wire_size = count + 4;
+      return 0;
+   }
+#endif
    void *input = fl_temp_get(vws, 0, count);
    if (!input)
       return -ENOMEM;
@@ -138,6 +213,17 @@ fl_read_payload(struct virgl_vtest_winsys *vws, void *dst, uint32_t size, uint32
       *received = fl_wire_us();
       int z;
 #if FL_VTEST_LZ4
+#if FL_VTEST_SPARSE
+      if (blocks) {
+         int decoded = fl_decompress(input, dst, count, size);
+         fl_temp_put(vws, 0, input);
+         if (decoded <= 0 || fl_unpack_blocks(dst, decoded, vws->fl_previous, base, size))
+            return -EPROTO;
+         vws->fl_previous_size = size;
+         *wire_size = count + 4;
+         return 0;
+      }
+#endif
       if (fl_decompress)
          z = fl_decompress(input, dst, count, size) == (int)size ? Z_OK : Z_DATA_ERROR;
       else

@@ -33,6 +33,25 @@ oh_from_egl(int width, int height, const int *rects, int count)
    return result;
 }
 
+static inline struct oh_box
+oh_read_bounds(const struct oh_region *r)
+{
+   if (r->count < 1 || r->count > 32)
+      return (struct oh_box){0};
+   struct oh_box b = r->boxes[0];
+   int right = b.x + b.w, bottom = b.y + b.h;
+   for (int i = 1; i < r->count; ++i) {
+      struct oh_box a = r->boxes[i];
+      if (a.x < b.x) b.x = a.x;
+      if (a.y < b.y) b.y = a.y;
+      if (a.x+a.w > right) right = a.x+a.w;
+      if (a.y+a.h > bottom) bottom = a.y+a.h;
+   }
+   b.w = right-b.x;
+   b.h = bottom-b.y;
+   return (int64_t)b.w*b.h <= 131072 ? b : (struct oh_box){0};
+}
+
 // Only compact the private repair list. All source pixels belong to the
 // current raster, so copying the bounding box is safe when no more costly
 // than separate row copies. Do not alter producer damage or buffer age.

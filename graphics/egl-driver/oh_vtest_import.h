@@ -28,6 +28,25 @@ fl_vtest_import(struct virgl_winsys *vws, struct winsys_handle *handle,
    uint64_t bytes = (uint64_t)handle->stride * (templ->height0 - 1) + handle->offset + row;
    if (!row || handle->stride < row || bytes > INT32_MAX)
       return NULL;
+   struct virgl_vtest_winsys *ws = virgl_vtest_winsys(vws);
+   struct fl_slot_key key = {0};
+   if (FL_VTEST_SPARSE && !ws->protocol_version && !handle->offset &&
+       templ->target == PIPE_TEXTURE_2D &&
+       (templ->format == PIPE_FORMAT_R8G8B8A8_UNORM || templ->format == PIPE_FORMAT_B8G8R8A8_UNORM))
+      key = fl_slot_key(handle->handle, templ->width0, templ->height0,
+                        handle->stride, templ->format);
+   FL_VTEST_GUARD(ws);
+   bool found;
+   struct fl_slot *slot = fl_slot_find(&ws->slots, key, &found);
+   if (found) {
+      struct virgl_hw_res *shared = NULL;
+      virgl_vtest_resource_reference(vws, &shared, slot->texture);
+      *plane = *stride = *offset = *blob_mem = 0;
+      *modifier = 0;
+      if (ws->fl_reads <= 2048)
+         fl_virgl_trace("slot reimport");
+      return shared;
+   }
    void *base = os_mmap(NULL, bytes, PROT_READ, MAP_SHARED, handle->handle, 0);
    if (base == MAP_FAILED)
       return NULL;
@@ -44,8 +63,37 @@ fl_vtest_import(struct virgl_winsys *vws, struct winsys_handle *handle,
    res->oh_bytes = bytes;
    res->oh_stride = handle->stride;
    res->oh_offset = handle->offset;
+   if (slot) {
+      virgl_vtest_resource_reference(vws, &slot->texture, res);
+      slot->key = key;
+      slot->used = ++ws->slots.clock;
+   }
    return res;
 }
+
+#if FL_VTEST_SPARSE
+static bool
+fl_gpu_resolve(struct virgl_vtest_winsys *stream, struct virgl_hw_res *res,
+               unsigned src, unsigned sf)
+{
+   unsigned df = res->format;
+   bool swap = sf != df;
+   if (swap) {
+      uint32_t cmd[] = {
+         VIRGL_CMD0(VIRGL_CCMD_BLIT, 0, VIRGL_CMD_BLIT_SIZE),
+         VIRGL_CMD_BLIT_S0_MASK(15), 0, 0,
+         res->res_handle, 0, pipe_to_virgl_format(df), 0, 0, 0, res->width, res->height, 1,
+         src, 0, pipe_to_virgl_format(sf), 0, 0, 0, res->width, res->height, 1
+      };
+      return !virgl_vtest_submit_cmd(stream, cmd, sizeof cmd / sizeof *cmd);
+   }
+   uint32_t cmd[] = {
+      VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, VIRGL_CMD_RESOURCE_COPY_REGION_SIZE),
+      res->res_handle, 0, 0, 0, 0, src, 0, 0, 0, 0, res->width, res->height, 1
+   };
+   return !virgl_vtest_submit_cmd(stream, cmd, sizeof cmd / sizeof *cmd);
+}
+#endif
 
 static void
 fl_vtest_refresh(struct virgl_winsys *vws, struct virgl_hw_res *res)
@@ -77,6 +125,15 @@ fl_vtest_refresh(struct virgl_winsys *vws, struct virgl_hw_res *res)
       memcpy(dst+l, src+l, r-l);
       if (first > y) first = y;
       end = y + 1;
+   }
+   if (res->oh_published) {
+      if (res->oh_published <= 2048) {
+         char note[96];
+         snprintf(note, sizeof note, "consume n=%u dst=%u direct=%u",
+                  res->oh_published, res->res_handle, first >= end);
+         fl_virgl_trace(note);
+      }
+      res->oh_published = 0;
    }
    if (first < end) {
 #if FL_VTEST_SPARSE
@@ -127,21 +184,7 @@ fl_vtest_refresh(struct virgl_winsys *vws, struct virgl_hw_res *res)
             fl_virgl_trace(msg);
          }
          if (equal) {
-            if (swap) {
-               uint32_t cmd[] = {
-                  VIRGL_CMD0(VIRGL_CCMD_BLIT, 0, VIRGL_CMD_BLIT_SIZE),
-                  VIRGL_CMD_BLIT_S0_MASK(15), 0, 0,
-                  res->res_handle, 0, pipe_to_virgl_format(df), 0, 0, 0, res->width, res->height, 1,
-                  src, 0, pipe_to_virgl_format(sf), 0, 0, 0, res->width, res->height, 1
-               };
-               res->oh_uploaded = !virgl_vtest_submit_cmd(stream, cmd, sizeof cmd / sizeof *cmd);
-               return;
-            }
-            uint32_t cmd[] = {
-               VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, VIRGL_CMD_RESOURCE_COPY_REGION_SIZE),
-               res->res_handle, 0, 0, 0, 0, src, 0, 0, 0, 0, res->width, res->height, 1
-            };
-            res->oh_uploaded = !virgl_vtest_submit_cmd(stream, cmd, sizeof cmd / sizeof *cmd);
+            res->oh_uploaded = fl_gpu_resolve(stream, res, src, sf);
             return;
          }
       }

@@ -1,0 +1,132 @@
+--- a/vtest/meson.build
++++ b/vtest/meson.build
+@@ -45,6 +45,7 @@
+    rt_dep,
+    cc.find_library('z', required: true),
+    dependency('liblz4'),
++   dependency('epoxy'),
+ ]
+ 
+ if with_tracing == 'percetto'
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -75,11 +75,14 @@
+ #include <xf86drm.h>
+ #endif
+ 
++#include "host-compare.h"
++
+ #define VTEST_MAX_TIMELINE_COUNT 64
+ 
+ struct vtest_resource {
+    struct list_head head;
+ 
++   bool flat_2d;
+    uint32_t server_res_id;
+    uint32_t res_id;
+ 
+@@ -175,6 +178,7 @@
+ 
+    unsigned protocol_version;
+    unsigned capset_id;
++   struct fl_compare compare;
+    bool context_initialized;
+ 
+    struct util_hash_table *resource_table;
+@@ -288,6 +292,7 @@
+       list_del(&res->head);
+    }
+ 
++   res->flat_2d = false;
+    res->res_id = client_res_id ? client_res_id : res->server_res_id;
+    res->iov.iov_base = NULL;
+    res->iov.iov_len = 0;
+@@ -742,6 +747,7 @@
+    ctx->out_fd = out_fd;
+ 
+    ctx->debug_name = NULL;
++   memset(&ctx->compare, 0, sizeof(ctx->compare));
+    memset(&ctx->readback, 0, sizeof(ctx->readback));
+    ctx->previous = NULL;
+    ctx->previous_size = 0;
+@@ -891,6 +897,7 @@
+    for (unsigned i = 0; i < 3; i++)
+       free(ctx->readback.saved[i]);
+    free(ctx->readback.pixels);
++   fl_compare_close(&ctx->compare);
+    free(ctx->readback.packet);
+    free(ctx->previous);
+    for (unsigned i = 0; i < 4; ++i)
+@@ -1325,6 +1332,8 @@
+    if (!res)
+       return -ENOMEM;
+    args->handle = res->res_id;
++   res->flat_2d = args->target == 2 && args->nr_samples <= 1 && args->array_size == 1 &&
++                  args->depth == 1 && !args->last_level;
+ 
+    ret = virgl_renderer_resource_create(args, NULL, 0);
+    if (ret) {
+@@ -1826,6 +1835,63 @@
+ 
+    bool cached = data_size && data_iov.iov_base == ctx->readback.pixels;
+    uint64_t begin = cached ? readback_us() : 0;
++   if (cached) {
++      struct fl_compare *p = &ctx->compare;
++      struct virgl_renderer_resource_info r = {0};
++      const char *mode = getenv("FL_GPU_COMPARE");
++      int match = 0;
++      if (!p->disabled && ctx->readback.target_cache && getenv("VIRGL_ANGLE_METAL") &&
++          mode && !strcmp(mode, "1") && do_transfer && res->flat_2d &&
++          data_size == 8294400 && !args->level && !args->offset &&
++          !args->box.x && !args->box.y && !args->box.z &&
++          args->box.w == 1920 && args->box.h == 1080 && args->box.d == 1 &&
++          args->stride == 7680 && (!args->layer_stride || args->layer_stride == data_size) &&
++          !virgl_renderer_resource_get_info(res->res_id, &r) &&
++          r.tex_id && r.width == 1920 && r.height == 1080 && r.stride == 7680 &&
++          (r.virgl_format == VIRGL_FORMAT_R8G8B8A8_UNORM ||
++           r.virgl_format == VIRGL_FORMAT_B8G8R8A8_UNORM)) {
++         match = fl_compare_frame(p, &r);
++         if (match < 0) {
++            fprintf(stderr, "FL_GPU_COMPARE disabled=%d\n", match);
++            p->disabled = true;
++            if (match == -2)
++               return -EIO;
++         }
++         p->valid = match >= 0;
++         if (ctx->readback.count < 2048)
++            fprintf(stderr, "FL_GPU_COMPARE n=%u match=%d us=%llu\n",
++                    ctx->readback.count + 1, match, (unsigned long long)(readback_us() - begin));
++      } else {
++         p->valid = false;
++      }
++      if (match == 2 && ctx->previous && ctx->previous_size == data_size) {
++         /* Keep virgl's exact format and Y inversion handling. The new box
++          * is in resource coordinates and writes into the full row stride. */
++         memcpy(data_iov.iov_base, ctx->previous, data_size);
++         args->box.x = p->x;
++         args->box.y = p->y;
++         args->box.w = p->w;
++         args->box.h = p->h;
++         args->offset = p->y * args->stride + p->x * 4;
++         args->layer_stride = 0;
++         if (ctx->readback.count < 2048)
++            fprintf(stderr, "FL_GPU_RECT n=%u pixels=%u\n", ctx->readback.count + 1, p->w * p->h);
++      }
++      if (match == 1 && ctx->previous && ctx->previous_size == data_size) {
++         uint8_t repeat[4] = {0, 0, 0, 0x80};
++         uint64_t ready = readback_us();
++         if (vtest_block_write(ctx->out_fd, repeat, 4) != 4)
++            return -EIO;
++         if (++ctx->readback.count <= 2048) {
++            fprintf(stderr, "FL_TARGET n=%u id=%u slot=0 recent=0\n",
++                    ctx->readback.count, args->handle);
++            fprintf(stderr, "FL_READBACK n=%u gpu=%llu encode=0 send=%llu\n",
++                    ctx->readback.count, (unsigned long long)(ready - begin),
++                    (unsigned long long)(readback_us() - ready));
++         }
++         return 0;
++      }
++   }
+    if (do_transfer) {
+       ret = virgl_renderer_transfer_read_iov(res->res_id,
+                                              ctx->ctx_id,

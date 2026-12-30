@@ -13,7 +13,7 @@ struct wsfile_slot {
     char path[512];
     struct hub_wsfile info;
     zx_handle_t vmo;
-    unsigned hash, next;
+    unsigned hash, next, links;
     zx_koid_t koid;
     struct ws_acl *access_acl;
 };
@@ -25,6 +25,7 @@ static pthread_mutex_t wsfile_gate = PTHREAD_MUTEX_INITIALIZER;
 struct wsfile_reply {
     unsigned txid;
     int status;
+    unsigned links;
     struct hub_wsfile info;
 };
 
@@ -96,8 +97,25 @@ static void wsf_reap_locked(void) {
         }
     }
 }
+// Linked names share one identity, ACL and metadata. Unlinked descriptions
+// hold their own VMO handles and do not count towards st_nlink.
+static void wsf_update_links_locked(struct wsfile_slot *s) {
+    for (unsigned i = 0; i < WSF_SLOTS; ++i) {
+        struct wsfile_slot *peer = &wsf_slots[i];
+        if (peer != s && peer->vmo && peer->koid == s->koid && peer->path[0]) {
+            peer->info = s->info;
+            peer->links = s->links;
+            peer->access_acl = s->access_acl;
+        }
+    }
+}
+
 static zx_handle_t wsf_retire_locked(struct wsfile_slot *s) {
     wsf_unlink_locked(s);
+    if (--s->links) {
+        wsf_update_links_locked(s);
+        s->access_acl = NULL; // surviving aliases own the ACL
+    }
     if (s->access_acl) {
         s->path[0] = 0;
         ++wsf_retired;
@@ -148,6 +166,7 @@ static int wsf_publish_locked(const struct directory_message *m, zx_handle_t vmo
         s->next = wsf_heads[b];
         wsf_heads[b] = (unsigned)(s - wsf_slots) + 1;
         s->access_acl = acl;
+        s->links = 1;
     }
     s->koid = koid;
     s->vmo = vmo;
@@ -156,6 +175,49 @@ static int wsf_publish_locked(const struct directory_message *m, zx_handle_t vmo
     s->info.gid = m->dir.gid;
     s->info.size = size;
     strcpy(s->info.label, m->dir.label);
+    if (s->links > 1)
+        wsf_update_links_locked(s);
+    return 0;
+}
+
+enum { WSF_LINK = 3, WSF_STAT = 4 };
+// Input handle ownership passes to the new name only on successful link.
+static int wsf_inode_locked(const struct directory_message *m, zx_handle_t vmo,
+                            zx_koid_t koid, struct wsfile_reply *reply) {
+    struct wsfile_slot *src = wsf_find_locked(m->req.path, NULL);
+    if (m->req.ticket == WSF_STAT) {
+        if (!src || src->koid != koid) {
+            src = NULL;
+            for (unsigned i = 0; i < WSF_SLOTS; ++i)
+                if (wsf_slots[i].vmo && wsf_slots[i].koid == koid) {
+                    src = &wsf_slots[i];
+                    break;
+                }
+        }
+        if (!src)
+            return -ENOENT;
+    } else {
+        if (!src || src->koid != koid)
+            return -ENOENT;
+        if (!wsf_valid_path(m->destination, sizeof m->destination))
+            return -EINVAL;
+        unsigned bucket;
+        if (wsf_find_locked(m->destination, &bucket))
+            return -EEXIST;
+        struct wsfile_slot *dst = wsf_free_locked();
+        if (!dst)
+            return -ENOSPC;
+        dst->koid = koid;
+        dst->vmo = vmo;
+        strcpy(dst->path, m->destination);
+        dst->hash = bucket;
+        dst->next = wsf_heads[bucket];
+        wsf_heads[bucket] = (unsigned)(dst - wsf_slots) + 1;
+        ++src->links;
+        wsf_update_links_locked(src);
+    }
+    reply->info = src->info;
+    reply->links = src->links;
     return 0;
 }
 
@@ -166,19 +228,23 @@ static void reply_wsfile_publish(zx_handle_t server, const struct directory_mess
     zx_handle_t retired = 0;
     zx_info_handle_basic_t info;
     if (in_vmo && m->dir.mode >> 12 == 8 && m->dir.label[255] == 0 &&
-        wsf_valid_path(m->req.path, sizeof m->req.path) && !zx_vmo_get_size(in_vmo, &vsize) &&
+        ((m->req.ticket == WSF_STAT && !m->req.path[0]) ||
+         wsf_valid_path(m->req.path, sizeof m->req.path)) && !zx_vmo_get_size(in_vmo, &vsize) &&
         !zx_object_get_info(in_vmo, ZX_INFO_HANDLE_BASIC, &info, sizeof info, NULL, NULL)) {
         // Order: parent namespace, then shared files. ACL inheritance and
         // publication are one atomic operation w.r.t. parent default changes.
         mtx_lock(&gate);
         pthread_mutex_lock(&wsfile_gate);
-        reply.status = wsf_publish_locked(m, in_vmo, info.koid, vsize, &retired);
+        if (m->req.ticket == WSF_LINK || m->req.ticket == WSF_STAT)
+            reply.status = wsf_inode_locked(m, in_vmo, info.koid, &reply);
+        else if (m->req.ticket <= 1)
+            reply.status = wsf_publish_locked(m, in_vmo, info.koid, vsize, &retired);
         pthread_mutex_unlock(&wsfile_gate);
         mtx_unlock(&gate);
     }
     if (retired)
         zx_handle_close(retired);
-    if (in_vmo && reply.status)
+    if (in_vmo && (reply.status || m->req.ticket == WSF_STAT))
         zx_handle_close(in_vmo);
     zx_channel_write(server, 0, &reply, sizeof reply, NULL, 0);
 }
@@ -229,7 +295,9 @@ static void reply_wsfile_move(zx_handle_t server, const struct directory_message
     if (is_move) {
         struct wsfile_slot *src = wsf_find_locked(oldp, NULL);
         struct wsfile_slot *victim = wsf_find_locked(newp, NULL);
-        if (m->req.ticket == 2) {
+        if (src && victim && src->koid == victim->koid) {
+            reply.status = 0;
+        } else if (m->req.ticket == 2) {
             // Both names stay indexed. Swap the complete objects in one
             // critical section, preserving duplicates held by open FDs.
             if (!src || !victim)
@@ -238,6 +306,9 @@ static void reply_wsfile_move(zx_handle_t server, const struct directory_message
                 struct hub_wsfile tmp = src->info;
                 zx_handle_t handle = src->vmo;
                 zx_koid_t koid = src->koid;
+                unsigned links = src->links;
+                src->links = victim->links;
+                victim->links = links;
                 struct ws_acl *acl = src->access_acl;
                 src->koid = victim->koid;
                 src->access_acl = victim->access_acl;
@@ -313,6 +384,38 @@ int hub_wsfile_publish(const char *path, zx_handle_t vmo, const struct hub_wsfil
     if (bytes != sizeof reply || count)
         return -EIO;
     return reply.status;
+}
+
+// Use the same authenticated VMO transfer as a publication. Stat is by
+// identity and survives unlink. Link must match the original name too.
+int hub_wsfile_inode(const char *path, zx_handle_t vmo, const char *dest, struct hub_wsfile *info) {
+    if (!registry || !vmo || !info || (dest && (!wsf_valid_path(path, 512) ||
+        !wsf_valid_path(dest, 512))))
+        return -EINVAL;
+    struct directory_message msg = {0};
+    msg.req.bind = HUB_WSFILE_PUBLISH;
+    msg.req.ticket = dest ? WSF_LINK : WSF_STAT;
+    msg.dir.mode = 0100000;
+    if (path && wsf_valid_path(path, 512))
+        strcpy(msg.req.path, path);
+    if (dest)
+        strcpy(msg.destination, dest);
+    struct wsfile_reply reply = {0};
+    unsigned bytes = 0, count = 0;
+    zx_handle_t send;
+    if (zx_handle_duplicate(vmo, ZX_RIGHT_SAME_RIGHTS, &send))
+        return -EIO;
+    zx_channel_call_args_t call = {
+        .wr_bytes = &msg, .wr_num_bytes = sizeof msg, .wr_handles = &send, .wr_num_handles = 1,
+        .rd_bytes = &reply, .rd_num_bytes = sizeof reply,
+    };
+    if (zx_channel_call(registry, 0, ZX_TIME_INFINITE, &call, &bytes, &count) ||
+        bytes != sizeof reply || count)
+        return -EIO;
+    if (reply.status)
+        return reply.status;
+    *info = reply.info;
+    return (int)reply.links;
 }
 
 int hub_wsfile_read(const char *path, struct hub_wsfile *info, zx_handle_t *vmo) {

@@ -381,6 +381,9 @@ static struct file *workspace_result(const char *path, int create, int *error) {
         current_context.size = *domain ? strlen(domain) + 1 : 0;
         return &current_context;
     }
+    // An inherited descriptor can outlive the directory entry. Allocate
+    // its inode without looking up or publishing an empty pathname.
+    int detached = create == WS_IMPORT && !*path;
     int attr = !strncmp(path, "/proc/", 6) && strstr(path, "/attr/") != NULL;
     if (attr)
         create = 1;
@@ -394,11 +397,11 @@ static struct file *workspace_result(const char *path, int create, int *error) {
             return NULL;
     } else
 #endif
-    if (!attr && strncmp(path, "/dev/", 5) && !storage_tree(path) &&
+    if (!detached && !attr && strncmp(path, "/dev/", 5) && !storage_tree(path) &&
         strncmp(path, "/tmp/", 5) && strcmp(path, "/tmp") &&
         !general_tmpfs_child(path))
         return NULL;
-    int present = workspace_find(path, strlen(path));
+    int present = detached ? -1 : workspace_find(path, strlen(path));
     if (present >= 0) {
         if (params[present].registered) {
             *error = ws_restore(present);
@@ -469,7 +472,7 @@ static struct file *workspace_result(const char *path, int create, int *error) {
     }
     params[i].uid = parameter && pid != 1 ? 0 : uid;
     params[i].gid = parameter && pid != 1 ? 0 : gid;
-    inherit_project(i, path);
+    if (!detached) inherit_project(i, path);
     strcpy(params[i].path, path);
     params[i].file = (struct file){params[i].path, NULL, 0, 0100660};
     if (parameter && pid != 1) {
@@ -479,7 +482,7 @@ static struct file *workspace_result(const char *path, int create, int *error) {
         workspace_vmo_size_refresh(i);
     }
     charge_inode(i);
-    workspace_index(i);
+    if (!detached) workspace_index(i);
     if (i == workspace_limit)
         workspace_sample(++workspace_limit, 0);
     return &params[i].file;
@@ -768,7 +771,7 @@ int inherit_directories(uint32_t v, uint64_t off, unsigned count) {
             }
             if (present)
                 continue;
-            if (d.mount_kind > GM_EXT4 || d.mount_flags >> 31 || d.inherit > 1 ||
+            if (d.mount_kind > GM_SHAREFS || d.mount_flags >> 31 || d.inherit > 1 ||
                 (d.inherit && d.mount_group) || d.mount_group > 64 || d.parent_group > 64 ||
                 (d.mount_group && d.parent_group)) {
                 char msg[200];
@@ -2037,6 +2040,7 @@ static int filesystem_info(const struct file *file, const char *path, uint64_t o
     return copyout(out, &info, sizeof info) < 0 ? -14 : 0;
 }
 #include "rename.inc"
+#include "workspace-hardlink.inc"
 #include "transfer-file.inc"
 #ifdef FL_CORE_IMAGES
 #include "usb-guest.inc"
@@ -2104,6 +2108,7 @@ static long installer_metadata(const char *path, long nr, const uint64_t *x,
 #include "yundun-lib.inc"
 #include "fs28-haplib.inc"
 #include "f31-devnode.inc"
+#include "stream-position.h"
 static long file_dispatch(long nr, uint64_t *x, char path[512]) {
     if (nr == FL_memfd_create)
         return memfd_new(x[0], x[1]);
@@ -2180,6 +2185,16 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         }
         }
     }
+    if (file && (file == &socket_node || file == &inet_socket_node ||
+                 (file->mode >> 12) == 1 || pty_node_is(file))) {
+        int v2 = nr == FL_preadv2 || nr == FL_pwritev2;
+        int pos = v2 || nr == FL_pread64 || nr == FL_pwrite64 || nr == FL_preadv || nr == FL_pwritev;
+        long op = stream_position_op(nr, pos ? x[3] : 0, v2 ? (unsigned)x[5] : 0);
+        if (op < 0) return op;
+        nr = op;
+    }
+    if (nr == FL_pwrite64 && (int64_t)x[3] < 0)
+        return -EINVAL;
     if (file && handles[fd].memfd) {
         long result = memfd_call(fd, nr, x);
         if (result != -ENOSYS)
@@ -2569,6 +2584,17 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
             return heap_alloc(file->path, x[1], x[2]);
         if (dma_by_fd(fd)) {
             unsigned pid, uid = ~0u, gid;
+#if FL_HOST_DISPLAY
+            if (x[1] == 0x40046279u) {
+                struct fl_dma *d = dma_by_fd(fd);
+                struct fl_host_frame entry = {.koid=d->koid};
+                if (!guest_fb || d->size != FB_BYTES || FB_WIDTH != 1920 || FB_HEIGHT != 1080 ||
+                    strcmp(guest_domain(),"u:r:render_service:s0") || !(d->flags & 3))
+                    return -13;
+                if (__arch_copy_from_user(&entry.token,(void *)x[2],4)) return -14;
+                return zx_vmo_write(guest_fb,&entry,fl_host_offset(d->koid),sizeof entry) ? -5 : 0;
+            }
+#endif
             if ((unsigned)x[1] == FL_DMA_SET_INFO)
                 guest_ids(&pid, &uid, &gid);
             return fl_dma_ioctl_uid(dma_by_fd(fd), x[1], x[2], uid);
@@ -2685,6 +2711,8 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
             return lookup_error;
         return vfs_xattr_tail(f, path, list ? NULL : key, nr, x, list, fd_op, follow);
     }
+    case FL_linkat:
+        return ws_linkat(path, x);
     case FL_symlinkat: {
         char target[512];
         int rc = getpath(target, x[0]);
@@ -2997,12 +3025,13 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         if (!backing(file))
             return -38;
         struct file *p = mutable_node(file);
-        if (!p || !(file_status(fd) & 3))
+        if (!p || !(file_status(fd) & 3) || (file_status(fd) & 3) == 3)
             return -9;
         file_pos_lock(fd);
         ws_shared_refresh(p);
         unsigned char buf[4096];
-        size_t n = x[2], pos = nr == FL_pwrite64 ? (size_t)x[3] : (size_t)desc_pos_load(fd);
+        size_t n = x[2] < 0x7ffff000ULL ? x[2] : 0x7ffff000ULL;
+        size_t pos = nr == FL_pwrite64 ? (size_t)x[3] : (size_t)desc_pos_load(fd);
         if (file_status(fd) & 0x400)
             pos = p->size;
         if (pos > INT64_MAX || n > INT64_MAX - pos) {
@@ -3145,7 +3174,7 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
             return exchange_workspace(p, old, path, dest);
         if (old && nr == FL_renameat2 && (unsigned)x[4])
             return -17;
-        if (old == p)
+        if (old && ws_same_file(old, p))
             return 0;
         rc = move_workspace(p, old, path, dest, nr == FL_renameat2 && x[4]);
         if (!rc && (wsfile_shareable(path) || wsfile_shareable(dest))) {
@@ -3560,6 +3589,12 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         char mount_type[512] = {0};
         int type_rc = nr == FL_mount ? getpath(mount_type, x[2]) : -1;
         if (nr == FL_mount && !(x[3] & (4096 | 8192 | 0x1e0000))) {
+#ifndef FL_BOARD_HMDFS
+            if (!type_rc && !strcmp(mount_type, "sharefs")) {
+                int home_rc = home_mount(path, x);
+                if (home_rc != -ENOSYS) return home_rc;
+            }
+#endif
             if (!type_rc && (!strcmp(mount_type, "hmdfs") || !strcmp(mount_type, "sharefs")))
                 return hm_mount(mount_type, path, x);
             long ffs_m = fl_ffs_mount(path, nr, type_rc ? NULL : mount_type, x);
@@ -3709,33 +3744,67 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         if (x[1] <= strlen(fs_view->cwd))
             return -34;
         return copyout(x[0], fs_view->cwd, strlen(fs_view->cwd) + 1);
-    case FL_chdir:
-    case FL_fchdir:
-        if (nr == FL_chdir) {
-            int rc = getpath(path, x[0]);
-            if (!rc)
-                rc = resolve_at(-100, path);
-            if (rc)
-                return rc;
-            file = lookup(path);
-            if (!file && storage_tree(path))
-                file = workspace(path, 0);
+    case FL_chdir: {
+        // Keep the path reached by the caller. Reversing the lower inode
+        // loses the selected alias and does not work through stacked mounts.
+        int rc = pathname(path, x[0]);
+        if (rc)
+            return rc;
+        int home = !strcmp(path, "/storage/Users/currentUser") &&
+                   !strcmp(guest_domain(), "u:r:hishell_hap:s0");
+        char key[512];
+        rc = guest_mount_path(-100, path);
+        if (!rc) {
+            strcpy(key, path);
+            rc = resolve_mount(key);
         }
+        if (rc)
+            return rc;
+        file = workspace_lookup(key, &rc);
+        if (!file && !rc)
+            file = lookup(key);
+        // Storage daemon and sibling applications may publish directories
+        // after AppSpawn forked. The local workspace is not authoritative.
+        int cold = !file && !rc && storage_tree(key);
+        if (cold)
+            file = import_dir_result(key, &rc);
+        if (cold && !file && !rc)
+            file = import_wsfile_result(key, &rc);
+        if (!rc)
+            rc = !file ? -ENOENT : (file->mode >> 12) != 4 ? -ENOTDIR :
+                 access_mode(file, 1, 0x200);
+        if (home) {
+            const char *view = below(key, "/mnt/user") ? "user" :
+                               below(key, "/data/service") ? "service" :
+                               below(key, "/mnt/sandbox") ? "sandbox" : "other";
+            char msg[144];
+            snprintf(msg, sizeof msg, "FL_SHELL_HOME tid=%u view=%s cold=%d rc=%d\n",
+                     fl_signal_reader(), view, cold, rc);
+            zx_debug_write(msg, strlen(msg));
+        }
+        if (rc)
+            return rc;
+        const char *logical = path + strlen(fs_view->root);
+        strcpy(fs_view->cwd, *logical ? logical : "/");
+        return 0;
+    }
+    case FL_fchdir: {
         if (!file)
-            return nr == FL_chdir ? -2 : -9;
+            return -EBADF;
         if ((file->mode >> 12) != 4)
-            return -20;
+            return -ENOTDIR;
         if (!*file->path)
-            return -2;
-        if (nr == FL_fchdir && handles[fd].mount_file) {
+            return -ENOENT;
+        int rc = access_mode(file, 1, 0x200);
+        if (rc)
+            return rc;
+        if (handles[fd].mount_file) {
             if (mount_file_detached(fd))
-                return -95;
+                return -EOPNOTSUPP;
             return mount_file_base(handles[fd].mount_file, fs_view->cwd);
         }
-        if (fs_view->root[0])
-            return guest_logical_path(file->path, fs_view->cwd);
-        strcpy(fs_view->cwd, file->path);
-        return 0;
+        return guest_logical_path(file->path, fs_view->cwd);
+    }
     case FL_openat2:
     case FL_openat:
     case FL_newfstatat:
@@ -4942,6 +5011,21 @@ static long file_dispatch(long nr, uint64_t *x, char path[512]) {
         // Unlink and rename-over detach the name but keep the open VMO alive.
         if (!params[index].path[0])
             st[2] = file->mode; // st_nlink occupies the upper 32 bits
+        if (params[index].ws_shared && (file->mode >> 12) == 8 && !view && params[index].vmo) {
+            zx_info_handle_count_t refs;
+            // A single named inode has one hub handle plus this workspace
+            // handle. Additional names always have their own hub handles.
+            if (!params[index].path[0] ||
+                zx_object_get_info(params[index].vmo, ZX_INFO_HANDLE_COUNT, &refs, sizeof refs, NULL, NULL) ||
+                refs.handle_count > 2) {
+                struct hub_wsfile meta;
+                int links = hub_wsfile_inode(params[index].path, params[index].vmo, NULL, &meta);
+                if (links >= 0) {
+                    st[2] = meta.mode | ((uint64_t)links << 32);
+                    st[3] = meta.uid | ((uint64_t)meta.gid << 32);
+                }
+            }
+        }
     }
 #if defined(FL_CORE_IMAGES) || defined(FL_BOARD_DEVICES)
     struct file dev;
@@ -5189,6 +5273,22 @@ long file_call(long nr, uint64_t *x) {
     } else
         rc = file_dispatch(nr, x, path);
     long pipe_io_ms = pipe_pid ? zx_clock_get_monotonic() / 1000000 : 0;
+    if ((nr == FL_linkat || nr == FL_openat || nr == FL_openat2) &&
+        !strcmp(guest_domain(), "u:r:hishell_hap:s0")) {
+        // ARM64 linkat. Only emit a category, never the source or destination.
+        const char *kind = nr == FL_linkat ? "linkat" :
+            rc == -EFAULT || rc == -ENAMETOOLONG ? NULL :
+            !strcmp(path, "/dev/ptmx") ? "ptmx" :
+            !strncmp(path, "/dev/pts/", 9) ? "pts" :
+            !strcmp(path, "/usr/bin/zsh") ? "zsh" : NULL;
+        static unsigned seen;
+        if (kind && ++seen <= 32) {
+            char msg[120];
+            snprintf(msg, sizeof msg, "FL_SHELL_FILE tid=%u ms=%ld kind=%s rc=%ld\n",
+                     fl_signal_reader(), (long)(zx_clock_get_monotonic()/1000000), kind, rc);
+            zx_debug_write(msg, strlen(msg));
+        }
+    }
     if (rc != -EFAULT && rc != -ENAMETOOLONG)
         player_file_sample(nr, x, path, rc);
     if ((nr == FL_openat || nr == FL_openat2) && path[0] &&

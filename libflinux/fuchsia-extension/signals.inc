@@ -102,10 +102,19 @@ static void signal_thread(int tid, uint64_t mask, int live) {
     }
     signals[fl_thread_slot(tid, pid)].mask = mask;
     uint64_t pending = signals[fl_thread_slot(tid, pid)].queued | shared_signals.pending;
-    int fatal = live && ((pending & ~mask) & (1UL << 14)) && default_termination(15);
+    // A blocked default-fatal signal takes effect when unblocked. Use the
+    // same disposition check as immediate delivery, including SIGPIPE.
+    unsigned fatal = 0;
+    for (uint64_t ready = live ? pending & ~mask : 0; ready; ready &= ready - 1) {
+        unsigned sig = (unsigned)__builtin_ctzll(ready) + 1;
+        if (default_termination(sig)) {
+            fatal = sig;
+            break;
+        }
+    }
     GATE_UNLOCK();
     if (fatal)
-        terminate_guest(15);
+        terminate_guest(fatal);
 }
 static long send_thread_signal(int group, int target, unsigned sig) {
     if (group <= 0 || target <= 0)

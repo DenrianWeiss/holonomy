@@ -24,11 +24,33 @@ static void stamp_sender(struct tx *tx, struct sender_tokens *identity) {
     *identity = (struct sender_tokens){native_id(), native_first_id()};
 }
 
+// The commercial invoker uses a distinct 40-byte sender-info layout.
+// Record it only after successful copyout, scoped to this Binder generation.
+// The service-specific one-way extension is opt-in at the delivery site.
+static _Atomic unsigned sender_info_owner;
+
+static void sender_info_received(unsigned long req, unsigned owner) {
+    if (req == 0xc0286220UL && owner)
+        atomic_store_explicit(&sender_info_owner, owner, memory_order_relaxed);
+}
+
+static unsigned async_sender_generation(unsigned pid) {
+    return fl_pidns_root() ? 0 : fl_session_generation(pid);
+}
+
+static int live_async_sender(unsigned owner, unsigned pid, unsigned generation) {
+    int sid, group;
+    return owner && owner == atomic_load_explicit(&sender_info_owner, memory_order_relaxed) &&
+           pid && pid < FL_PID_LIMIT && generation && !fl_pidns_root() &&
+           !fl_session_query(pid, &sid, &group) && fl_session_generation(pid) == generation;
+}
+
 static void prepare_sender(struct incoming_sender *pending, struct tx *tx, struct sender_tokens identity,
-                           unsigned cmd) {
+                           unsigned cmd, int retain_async_pid) {
     // Linux binder_transaction() supplies t->from only for synchronous
-    // requests. Keep the authenticated euid and token even when pid is zero.
-    if (cmd == 0x80407203U || (tx->flags & 1U))
+    // requests. An explicitly negotiated receiver may also consume the
+    // authenticated PID for one-way calls. Replies never carry it.
+    if (cmd == 0x80407203U || ((tx->flags & 1U) && !retain_async_pid))
         tx->pid = 0;
     pending->value = (struct binder_sender){identity, tx->pid};
     pending->ready = 1;

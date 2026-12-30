@@ -5,7 +5,7 @@
 // Serialized with the VM operation by the guest gate. A purge may
 // intersect several VMA types. Report the union, without guest addresses.
 enum { DISCARD_FRESH = 1, DISCARD_COW = 2, DISCARD_HINT = 4, DISCARD_ROM = 8,
-       DISCARD_SCAN = 16, DISCARD_ZERO = 32 };
+       DISCARD_SCAN = 16, DISCARD_ZERO = 32, DISCARD_DIRECT = 64 };
 static unsigned discard_paths;
 
 struct discard_record {
@@ -25,6 +25,31 @@ static void discard_note_vmo(zx_handle_t vmo, uint64_t offset, uint64_t len, int
         discard_note_koid(info.koid, offset, len, op);
 }
 
+// Only a successful offset-zero mapping of a freshly created private
+// ROM copy grants this proof. The guest gate serializes VM changes.
+// ro_seal_unmap removes overwritten, sealed and unmapped fragments.
+// Revoke before a possibly partial move or an executable transition.
+// Inherited, pager-backed and ambiguous sources still use the VMAR walk.
+static void discard_revoke(uintptr_t start, size_t len) {
+    if (!len || start >= ro_high)
+        return;
+    uintptr_t end = len > UINTPTR_MAX - start ? UINTPTR_MAX : start + len;
+    for (struct ro_source *s = ro_sources; s; s = s->next)
+        if (s->start < end && start < s->end)
+            s->direct_rom = 0;
+}
+
+static int restore_rom_bytes(const struct ro_source *s, size_t offset, size_t size) {
+    discard_paths |= DISCARD_ROM;
+    size_t copy = s->available - offset;
+    if (copy > size)
+        copy = size;
+    if (zx_vmo_write(s->vmo, s->rom + offset, offset, copy) ||
+        (copy < size && zx_vmo_op_range(s->vmo, ZX_VMO_OP_ZERO, offset + copy, size - copy, NULL, 0)))
+        return -5;
+    return 0;
+}
+
 static int discard_rom(zx_handle_t region, uintptr_t start, uintptr_t end) {
     // Pager slices and inherited SNAP_FILE copies without a ROM source
     // both take the non-destructive hint path. When no byte restoration
@@ -33,6 +58,18 @@ static int discard_rom(zx_handle_t region, uintptr_t start, uintptr_t end) {
     const struct ro_source *candidate = ro_sources;
     while (candidate && (!candidate->rom || candidate->end <= start || candidate->start >= end))
         candidate = candidate->next;
+    if (candidate && candidate->direct_rom && region == arena &&
+        ro_covers(candidate, start, end - start)) {
+        size_t offset = start - candidate->start;
+        zx_info_handle_basic_t info;
+        if (offset < candidate->available &&
+            !zx_object_get_info(candidate->vmo, ZX_INFO_HANDLE_BASIC, &info, sizeof info, NULL, NULL) &&
+            info.koid == candidate->koid &&
+            ro_lookup(info.koid, start, offset, end - start) == candidate) {
+            discard_paths |= DISCARD_DIRECT;
+            return restore_rom_bytes(candidate, offset, end - start);
+        }
+    }
     if (!candidate && !zx_vmar_op_range(region, ZX_VMAR_OP_DONT_NEED, start, end - start, NULL, 0)) {
         discard_paths |= DISCARD_HINT;
         return 0;
@@ -64,15 +101,8 @@ static int discard_rom(zx_handle_t region, uintptr_t start, uintptr_t end) {
                 // only a non-destructive hint rather than failing with -95.
                 if (!zx_vmar_op_range(region, ZX_VMAR_OP_DONT_NEED, start, size, NULL, 0))
                     discard_note_koid(id, offset, size, 3);
-            } else {
-                discard_paths |= DISCARD_ROM;
-                size_t copy = s->available - offset;
-                if (copy > size)
-                    copy = size;
-                if (zx_vmo_write(s->vmo, s->rom + offset, offset, copy) ||
-                    (copy < size && zx_vmo_op_range(s->vmo, ZX_VMO_OP_ZERO,
-                                                      offset + copy, size - copy, NULL, 0)))
-                    return -5;
+            } else if (restore_rom_bytes(s, offset, size)) {
+                return -5;
             }
         }
         start = stop;

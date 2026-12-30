@@ -12,7 +12,7 @@
 #define FL_FIFO_RECHECK (0x20000u | 0x0800u) // RECHECK in zircon-pal/poll.c
 
 struct fl_fifo_map_ent {
-    unsigned used, refs, pid;
+    unsigned used, refs;
     struct file *node;         // &params[idx].file; slot not reaped while refs > 0
     struct fl_fifo_ring *ring; // mapped VMO address in this process (or NULL)
 };
@@ -115,11 +115,9 @@ static void fl_fifo_ops_wake(void *ctx, struct fl_fifo_ring *r) {
 
 static void fl_fifo_ops_sigpipe(void *ctx) {
     (void)ctx;
-    unsigned pid = 0, uid = 0, gid = 0;
-    guest_ids(&pid, &uid, &gid);
-    // route_signal_info(code=0) takes the guest gate itself: drop ours first.
+    // Like anonymous pipes, signal only the thread that attempted IO.
     unlock_guest();
-    (void)fl_route_signal(FL_SIGNAL_PID, (int)pid, 13);
+    guest_socket_sigpipe();
     lock_guest();
 }
 
@@ -134,10 +132,10 @@ static unsigned fl_fifo_poll_query(void *file) {
 
 // Caller holds guest gate. Finds or creates the local mapping entry for f.
 static struct fl_fifo_map_ent *fl_fifo_entry_for(const struct file *f, int create, int pin) {
-    unsigned pid = 0, uid = 0, gid = 0;
-    guest_ids(&pid, &uid, &gid);
+    // The table belongs to this runner. A fork child restores its FDs
+    // before publishing the new guest PID, without changing address space.
     for (unsigned i = 0; i < FL_FIFO_LOCAL_MAPS; ++i)
-        if (fl_fifo_maps[i].used && fl_fifo_maps[i].pid == pid && fl_fifo_maps[i].node == f) {
+        if (fl_fifo_maps[i].used && fl_fifo_maps[i].node == f) {
             if (pin)
                 fl_fifo_maps[i].refs++;
             return &fl_fifo_maps[i];
@@ -177,7 +175,6 @@ static struct fl_fifo_map_ent *fl_fifo_entry_for(const struct file *f, int creat
     struct fl_fifo_map_ent *e = &fl_fifo_maps[slot];
     memset(e, 0, sizeof *e);
     e->used = 1;
-    e->pid = pid;
     e->node = (struct file *)f;
     e->ring = (struct fl_fifo_ring *)addr;
     e->refs = pin ? 1u : 0u;
@@ -476,7 +473,6 @@ static long fifo_dup_desc(int fd, int target, int exact, int cloexec) {
         return target;
     handles[target].fifo_ctx = ctx;
     if (fl_socket_watch_attach(&handles[target].watch, e->ring, ctx, fl_fifo_poll_query)) {
-        handles[target].fifo_ctx = NULL;
         close_fd(target); // balances refs; last_alias false since fd still open
         return -ENOMEM;
     }
@@ -542,7 +538,10 @@ static long fifo_fd_dispatch(long nr, unsigned fd, const struct file *file, uint
                 continue;
             }
             size_t want = seg < FL_FIFO_CHUNK ? seg : FL_FIFO_CHUNK;
-            long n = fl_fifo_core_read_chunk(ring, &FL_FIFO_RUNNER_OPS, NULL, buf, want, nonblock);
+            // Once any bytes were read, do not wait for another writer
+            // just to fill a large buffer or the next vector.
+            long n = fl_fifo_core_read_chunk(ring, &FL_FIFO_RUNNER_OPS, NULL, buf, want,
+                                              nonblock || done != 0);
             if (n <= 0) {
                 if (n < 0)
                     return done ? (long)done : n;
@@ -692,49 +691,114 @@ int fl_fifo_is_node(const struct file *f) {
     return pi >= 0 && params[pi].fifo;
 }
 
-// Restore one inherited named FIFO fd into target without blocking open.
-// leader == target creates a fresh local open description on the shared ring;
-// leader != target dups the already-restored leader description so dup/fork
-// share one description and only the last close releases reader/writer slots.
-static int fl_fifo_fork_restore_inner(unsigned target, unsigned leader, unsigned flags,
-                                      unsigned cloexec, const char *path) {
-    if (target >= MAXFD || leader > target || leader >= MAXFD || !path || path[0] != '/' ||
-        strlen(path) >= 512)
-        return -EINVAL;
-    if (leader != target) {
-        if (!handles[leader].file || !fl_fifo_is_node(handles[leader].file))
-            return -ENOENT;
-        int rfd = fifo_dup_desc((int)leader, (int)target, 1, cloexec);
-        if (rfd < 0)
-            return rfd;
-        handles[rfd].flags = file_status((unsigned)leader);
-        handles[rfd].cloexec = cloexec ? 1 : 0;
-        return 0;
+// A transferred description owns one reader/writer reference before the
+// parent can close it. Fork is not a new open: no DAC lookup, rendezvous,
+// r_total/w_total change or ENXIO when the original reader has already left.
+struct fifo_transfer {
+    struct fifo_transfer *next;
+    struct fl_fifo_map_ent *entry;
+    unsigned mode;
+};
+static _Thread_local struct fifo_transfer *fifo_transfers;
+
+static int fifo_fork_pin(unsigned fd) {
+    unsigned flags = file_status(fd);
+    if (flags & OA_PATH) return 0;
+    struct fifo_transfer *t = malloc(sizeof *t);
+    if (!t) return -ENOMEM;
+    struct fl_fifo_map_ent *e = fl_fifo_entry_for(handles[fd].file, 0, 1);
+    if (!e) {
+        free(t);
+        return -EBADF;
     }
-    struct file *wf = workspace(path, 0);
-    if (!wf || !fl_fifo_is_node(wf))
-        wf = import_wsfile(path);
-    if (!wf || !fl_fifo_is_node(wf))
-        return -ENOENT;
-    int tfd = (int)fifo_open_file(wf, (flags & 3u) | FL_FIFO_NONBLOCK, 0);
-    if (tfd < 0)
-        return tfd;
-    if ((unsigned)tfd != target) {
-        int moved = fifo_dup_desc(tfd, (int)target, 1, cloexec);
-        close_fd(tfd); // alias closed: last_alias is false, ring counts preserved
-        if (moved < 0)
-            return moved;
-    }
-    handles[target].flags = flags & 0x37fc03u;
-    handles[target].cloexec = cloexec ? 1 : 0;
-    handles[target].pos = 0;
+    *t = (struct fifo_transfer){fifo_transfers, e, fl_fifo_fmode(flags)};
+    fifo_transfers = t;
+    fl_fifo_spin_lock(e->ring);
+    if (t->mode & 1) e->ring->readers++;
+    if (t->mode & 2) e->ring->writers++;
+    fl_fifo_spin_unlock(e->ring);
     return 0;
 }
 
-int fl_fifo_fork_restore_one(unsigned target, unsigned leader, unsigned flags,
-                             unsigned cloexec, const char *path) {
-    fl_fifo_no_waker_thread = 1; // fork child is single-threaded during fd restore
-    int rc = fl_fifo_fork_restore_inner(target, leader, flags, cloexec, path);
-    fl_fifo_no_waker_thread = 0;
-    return rc;
+void fifo_fork_finish(int launched) {
+    while (fifo_transfers) {
+        struct fifo_transfer *t = fifo_transfers;
+        fifo_transfers = t->next;
+        if (!launched)
+            fl_fifo_core_close(t->entry->ring, &FL_FIFO_RUNNER_OPS, NULL, t->mode);
+        t->entry->refs--;
+        free(t);
+    }
 }
+
+void fifo_fork_resume(void) {
+    for (unsigned i = 0; fl_fifo_live && i < FL_FIFO_LOCAL_MAPS; ++i)
+        if (fl_fifo_maps[i].used && fl_fifo_maps[i].refs)
+            fl_fifo_waker_register(fl_fifo_maps[i].ring);
+}
+
+void fifo_close_all(void) {
+    if (!fl_fifo_live) return;
+    FOR_OPEN_FD(unsigned, fd, 0)
+        if (fl_fifo_is_node(handles[fd].file))
+            close_fd(fd);
+}
+
+static int fifo_fork_attach(unsigned fd, unsigned leader, unsigned flags, unsigned cloexec,
+                            struct file *node) {
+    if (leader != fd) {
+        if (!fl_fifo_is_node(handles[leader].file)) return -EBADF;
+        fl_fifo_no_waker_thread = 1;
+        int rc = fifo_dup_desc(leader, fd, 1, cloexec);
+        fl_fifo_no_waker_thread = 0;
+        return rc < 0 ? rc : 0;
+    }
+    if (!fl_fifo_is_node(node)) return -EINVAL;
+    struct fl_fifo_watch_ctx *ctx = NULL;
+    struct fl_fifo_map_ent *e = fl_fifo_entry_for(node, 1, !(flags & OA_PATH));
+    if (!e) return -ENOMEM;
+    if (!(flags & OA_PATH)) {
+        ctx = malloc(sizeof *ctx);
+        if (!ctx) {
+            fl_fifo_core_close(e->ring, &FL_FIFO_RUNNER_OPS, NULL, fl_fifo_fmode(flags));
+            e->refs--;
+            return -ENOMEM;
+        }
+        *ctx = (struct fl_fifo_watch_ctx){e->ring, fl_fifo_fmode(flags)};
+    }
+    fd_set_file(fd, node);
+    handles[fd].flags = flags;
+    handles[fd].cloexec = !!cloexec;
+    handles[fd].pos = 0;
+    handles[fd].fifo_ctx = ctx;
+    if (ctx && fl_socket_watch_attach(&handles[fd].watch, ctx->ring, ctx, fl_fifo_poll_query)) {
+        close_fd(fd);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+#ifdef SB_HAS_FIFO
+// Consume the actual ring handle. Never replace a new file at an old name
+// with the inherited object, even when the FIFO was unlinked before fork.
+static int fifo_fork_take(const struct sb_fork_fd_rec *rec, zx_handle_t vmo) {
+    struct file *node = NULL;
+    if (vmo) {
+        struct hub_wsfile info = {.mode=rec->mode, .uid=rec->uid, .gid=rec->gid,
+                                  .size=FL_FIFO_VMO_BYTES};
+        if (!fl_fifo_import_if_magic(&info, vmo)) {
+            zx_handle_close(vmo);
+            return -EINVAL;
+        }
+        int err = 0;
+        node = workspace_result("", WS_IMPORT, &err);
+        if (!node) {
+            zx_handle_close(vmo);
+            return err ? err : -ENOMEM;
+        }
+        int pi = param_index(node);
+        fl_fifo_install_imported(node, pi, &info, vmo);
+    }
+    return fifo_fork_attach(rec->fd, rec->leader, rec->flags, rec->cloexec, node);
+}
+#endif

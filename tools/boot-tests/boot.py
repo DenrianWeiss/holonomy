@@ -125,7 +125,7 @@ if virtgpu:
     if '--gpu-probe' in sys.argv or name not in ('fl-test','fl-init'):
         sys.exit('Invalid virtio scanout mode')
     if name=='fl-test' and '--scanout' in sys.argv:
-        exe='fl-virtgpu-test'
+        exe='fl-virtgpu-io' if os.getenv('FL_PIXEL_TEST') == '1' else 'fl-virtgpu-test'
     elif name=='fl-init' and '--observe' in sys.argv and '--capture' in sys.argv:
         exe='fl-firstboot' if firstboot else 'fl-desktop' if desktop else 'fl-virtgpu'
     else:
@@ -149,7 +149,21 @@ if name == 'fl-init':
         model = os.environ.get('FL_QEMU_MODEL', 'emulator')
         if model not in ('emulator', 'virt'):
             sys.exit('FL_QEMU_MODEL must be emulator or virt')
-        (out / 'qemu-virt.bin').write_bytes(b'2' if model == 'virt' else b'1')
+        hdm_trace = os.getenv('FL_HDM_TRACE', '0')
+        if hdm_trace not in ('0', '1') or (hdm_trace == '1' and model != 'emulator'):
+            sys.exit('FL_HDM_TRACE=1 requires FL_QEMU_MODEL=emulator')
+        # Private first-boot volumes install all system packages. Provision a
+        # bounded virtual-board budget without modifying the signed OTA.
+        fresh_install = os.getenv('FL_OOBE_FRESH') == '1'
+        grace = os.getenv('FL_QEMU_INSTALL_GRACE_MS', '180000' if fresh_install else '0')
+        if not grace.isascii() or not grace.isdecimal() or int(grace) > 180000:
+            sys.exit('FL_QEMU_INSTALL_GRACE_MS expects 0..180000')
+        if fresh_install and int(grace):
+            (out/'qemu-install.bin').write_bytes(struct.pack('<I', int(grace)))
+            extra += ['-e', 'data/qemu-install.bin=qemu-install.bin']
+            print(f'QEMU first install watchdog allowance {grace} ms', flush=True)
+        selector = b'H' if hdm_trace == '1' else b'2' if model == 'virt' else b'1'
+        (out / 'qemu-virt.bin').write_bytes(selector)
         extra += ['-e', 'data/qemu-virt.bin=qemu-virt.bin']
     (out/'rtc.bin').write_bytes(struct.pack('<Q', epoch))
     extra += ['-e', 'data/rtc.bin=rtc.bin']
@@ -277,10 +291,13 @@ renderers = [vtest] if vtest else []
 if vtest and os.getenv('FL_VTEST_RESERVE'):
     renderers.extend(os.environ['FL_VTEST_RESERVE'].split(os.pathsep))
 if len(renderers) > 3 or len(set(renderers)) != len(renderers):
-    sys.exit('Expected at most three distinct renderer sockets')
-for path in renderers:
+    sys.exit('Expected distinct supported renderer sockets')
+display_ctl = os.getenv("FL_DISPLAY_CONTROL")
+if display_ctl and (not integrated or not vtest or display_ctl in renderers or len(renderers)!=3):
+    sys.exit('Display control requires three isolated renderer endpoints')
+for path in renderers + ([display_ctl] if display_ctl else []):
     endpoint = Path(path)
-    if (not integrated or not endpoint.is_absolute() or not endpoint.is_socket() or
+    if (not (integrated or exe == 'fl-virtgpu-io') or not endpoint.is_absolute() or not endpoint.is_socket() or
             endpoint.is_symlink() or endpoint.stat().st_uid != os.getuid() or
             endpoint.parent.stat().st_uid != os.getuid() or endpoint.parent.stat().st_mode & 0o077 or
             ',' in path):
@@ -290,7 +307,7 @@ if gadget or vtest or trace_port:
     # Keep physical device access and network listeners out of this transport.
     # QEMU runs inside out. A fresh private directory also avoids stale sockets.
     gadget_dir = Path(tempfile.mkdtemp(prefix='ffs-', dir=out))
-    disks += ['-device', f'virtio-serial-device,id=flffs,max_ports={7 if trace_port else 3 + len(renderers)}']
+    disks += ['-device', f'virtio-serial-device,id=flffs,max_ports={8 if display_ctl else 7 if trace_port else 3 + len(renderers)}']
     for idx, func in enumerate(('adb', 'hdc') if gadget else (), 1):
         endpoint = gadget_dir.name + '/' + func + '.sock'
         disks += ['-chardev', f'socket,id=fl{func},path={endpoint},server=on,wait=off',
@@ -301,6 +318,9 @@ if gadget or vtest or trace_port:
         disks += ['-chardev', f'socket,id=flvirgl{idx},path={path},server=off',
                   '-device', f'virtserialport,bus=flffs.0,nr={idx},name={port_name},chardev=flvirgl{idx}']
         print(f'VirGL vtest transport on virtio serial port {idx}', flush=True)
+    if display_ctl:
+        disks += ['-chardev',f'socket,id=flcontrol,path={display_ctl},server=off',
+                  '-device','virtserialport,bus=flffs.0,nr=7,name=fl.display,chardev=flcontrol']
     if trace_port:
         disks += ['-chardev', 'file,id=fltrace,path=virtio.log',
                   '-device', 'virtserialport,bus=flffs.0,nr=6,name=fl.trace,chardev=fltrace']
@@ -370,6 +390,10 @@ if dev_ca and 'FL_EXT4 op=dev-verity-root rc=0' not in s:
     sys.exit(f'Missing development root activation in {log}')
 if sign_core and 'FL_SIGN_HOOKS ready=1' not in s:
     sys.exit('Missing native signing provider. See '+str(log))
+if exe == 'fl-virtgpu-io' and 'FL_IO_PAGER_OK' not in s:
+    sys.exit('Metal pixel test failed. See ' + str(log))
+if virtgpu and name == "fl-test" and "FL_PIXEL_PAGER_OK generations=2 mapped=1 sparse=1 failure=1" not in s:
+    sys.exit("Pixel pager verification failed. See " + str(log))
 if virtgpu and (f'FL_GPU display0={screen_tag} enabled=1' not in s or
                 f'FL_DISPLAY scanout {screen_tag} XRGB8888 virtio-gpu 2D' not in s or
                 'FL_ERROR virtgpu' in s):

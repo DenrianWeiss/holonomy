@@ -452,10 +452,19 @@ static long dpu_call(unsigned fd, unsigned long op, uintptr_t arg) {
         return 0;
     }
     if (op==0xc0085221UL) {
+#if FL_HOST_DISPLAY && FL_ONLINE_SCANOUT && FL_DPU_VIRTUAL_V740
+        // Opt-in virtual single-screen profile. This VDI enables product
+        // composition and operator masks only for DPU_ACCEL_DPUV740.
+        // dkmd_res_mgr.h uses the same resource ioctl layouts for both
+        // profiles. Keep the same checked OPR, LBUF, scene and IOVA paths.
+        // The board hook above always owns hardware version reporting.
+        const uint64_t version = (1ULL << 48) | 0x8002ULL;
+#else
         // Real kernel CONFIG_DKMD_DPU_VERSION=840: v840/dpu_config.c dpu_config_get_version()
         // returns DPU_ACCEL_DPUV840 = 0x8009 (dkmd_res_mgr.h enum dpu_version_code).
         // hw_type = DPU_HW_TYPE_ASIC at bit 48; soc_type (bit 49) stays 0 (ES default).
         const uint64_t version = (1ULL << 48) | 0x8009ULL;
+#endif
         return __arch_copy_to_user((void *)arg,&version,sizeof version) ? -EFAULT : 0;
     }
     if (op==0xc0045225UL) {

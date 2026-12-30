@@ -1,0 +1,46 @@
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -167,7 +167,7 @@
+    uint32_t previous_size;
+    struct {
+       uint8_t *pixels, *packet;
+-      bool target_cache, blocks;
++      bool target_cache, blocks, bands, motion;
+       uint32_t target, clock, tag, key[3], age[3], length[3];
+       uint8_t *saved[3];
+       uint32_t size, count;
+@@ -816,8 +816,17 @@
+    static const char blocks_name[] = "fl-rs-sparse-v0\0targets1\0blocks1";
+    bool blocks = length == sizeof(blocks_name) &&
+       !memcmp(vtestname, blocks_name, sizeof(blocks_name));
++   static const char bands_name[] = "fl-rs-sparse-v0\0targets1\0blocks1\0bands1";
++   bool bands = length == sizeof bands_name && !memcmp(vtestname, bands_name, sizeof bands_name);
++   static const char motion_name[] = "fl-rs-sparse-v0\0targets1\0blocks1\0bands1\0move1";
++   const char *move = getenv("FL_VTEST_MOVE");
++   bands |= length == sizeof motion_name && !memcmp(vtestname,motion_name,sizeof motion_name);
++   ctx->readback.motion = bands && length == sizeof motion_name && (!move || strcmp(move,"0"));
++   blocks |= bands;
+    const char *opt = getenv("FL_VTEST_BLOCKS");
+    ctx->readback.blocks = ctx->sparse && blocks && (!opt || strcmp(opt,"0"));
++   const char *parallel = getenv("FL_VTEST_BANDS");
++   ctx->readback.bands = ctx->readback.blocks && bands && (!parallel || strcmp(parallel,"0"));
+    ctx->readback.target_cache = ctx->sparse && (blocks ||
+       (length == sizeof(history_name) && !memcmp(vtestname, history_name, sizeof(history_name)))) &&
+       (!history || strcmp(history, "0"));
+@@ -1727,6 +1736,7 @@
+ 
+ #define FL_BLOCK_ENCODER
+ #include "oh_vtest_blocks.h"
++#include "host-bands.h"
+ 
+ static int vtest_zlib_get(struct vtest_context *ctx, void *data, uint32_t size)
+ {
+@@ -1752,6 +1762,8 @@
+          raw[3] = 0x80 | (tag >> 24);
+          return vtest_block_write(ctx->out_fd, raw, 4);
+       }
++      if (cached && ctx->readback.bands && fl_dense_frame(ctx->previous, data, size))
++         return fl_send_bands(ctx, data, size);
+       unsigned packed = cached && ctx->readback.blocks ?
+          fl_pack_blocks(ctx->previous, data, size) : 0;
+       if (!packed) {

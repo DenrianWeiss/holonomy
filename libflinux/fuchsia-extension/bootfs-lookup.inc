@@ -25,11 +25,18 @@ struct tree {
                        "persist.sys.graphic.GpuApitype=0\n"
 // v1 selects the OS emulator service profile. v2 publishes the machine
 // identity consistently through productModel, softwareModel and hardwareModel.
-static const unsigned char virt_board_data[] =
-    "const.product.model=emulator\n"
-    "const.product.model_alias=QEMU-virt-aarch64\n"
-    "const.product.hardwareversion=QEMU-virt-aarch64\n"
-    FL_VIRT_COMMON;
+#define FL_EMULATOR_PROPERTIES "const.product.model=emulator\n" \
+                               "const.product.model_alias=QEMU-virt-aarch64\n" \
+                               "const.product.hardwareversion=QEMU-virt-aarch64\n" \
+                               FL_VIRT_COMMON
+static const unsigned char virt_board_data[] = FL_EMULATOR_PROPERTIES;
+// Only the explicit diagnostic boot profile enables the VDI's own INFO
+// gate and the matching HiLog domain. Keep normal boots unchanged.
+static const unsigned char virt_hdm_data[] = FL_EMULATOR_PROPERTIES
+    "vendor.debug.hdm_log_level=2\n"
+    "hilog.loggable.domain.d0014a0=I\n"
+    "persist.sys.hilog.loggable.domain.d0014a0=I\n";
+#undef FL_EMULATOR_PROPERTIES
 static const unsigned char virt_model_data[] =
     "const.product.model=QEMU-virt-aarch64\n"
     "const.product.model_alias=QEMU-virt-aarch64\n"
@@ -40,6 +47,10 @@ static const unsigned char virt_model_data[] =
 static const struct file virt_board = {
     FL_BOARD_DIR "/00_qemu_virt.para", virt_board_data,
     sizeof(virt_board_data) - 1, 0100444
+};
+static const struct file virt_hdm = {
+    FL_BOARD_DIR "/00_qemu_virt.para", virt_hdm_data,
+    sizeof(virt_hdm_data) - 1, 0100444
 };
 static const struct file virt_model = {
     FL_BOARD_DIR "/00_qemu_virt.para", virt_model_data,
@@ -102,14 +113,14 @@ static struct file *find(struct tree *t, const char *path) {
     return node;
 }
 static int attach_virt_board(struct tree *t, char version) {
-    if (version != '1' && version != '2')
+    if (version != '1' && version != '2' && version != 'H')
         return -1;
     const struct file *parent = find(t, FL_BOARD_DIR);
     if (!parent)
         return 0;
     if ((parent->mode >> 12) != 4 || find(t, virt_board.path))
         return -1;
-    t->board = version == '2' ? &virt_model : &virt_board;
+    t->board = version == '2' ? &virt_model : version == 'H' ? &virt_hdm : &virt_board;
     return 0;
 }
 static const struct file *resolve(struct tree *tree, const char *name, int follow) {

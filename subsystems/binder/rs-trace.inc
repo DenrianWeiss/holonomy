@@ -31,6 +31,25 @@ static int rs_render_target(const char *domain) {
     return !strcmp(domain, "u:r:render_service:s0");
 }
 
+// Registration shape in RSClientToRenderConnectionStub: NodeId, one
+// remote object and isFromRenderThread. Keep the opcode for ROM comparison.
+// Do not interpret other methods or the callback object itself.
+static uint64_t rs_listener_shape(const char *body, size_t size, uint64_t offset, unsigned *render) {
+    static const char token[] = "ohos.rosen.ClientToRenderConnection";
+    const size_t start = (12 + 2 * sizeof token + 3) & ~3UL;
+    if (offset != start + 8 || size != offset + 24 + 4 ||
+        !desktop_interface(body, size, token, sizeof token))
+        return 0;
+    uint64_t id;
+    unsigned is_render;
+    memcpy(&id, body + start, sizeof id);
+    memcpy(&is_render, body + size - 4, sizeof is_render);
+    if (is_render > 1 || !(id >> 32))
+        return 0;
+    *render = is_render;
+    return id;
+}
+
 static int rs_trace_sample(unsigned seq) {
     return seq && (seq <= 32 || (seq <= 65536 && !(seq & (seq - 1))));
 }
@@ -45,7 +64,7 @@ enum rs_command_action {
     RS_COMMAND_ANIMATION_FINISH, RS_COMMAND_ANIMATION_CANCEL, RS_COMMAND_SURFACE_CREATE,
     RS_COMMAND_BUFFER_NOTIFY, RS_COMMAND_CLEAR_CHILDREN, RS_COMMAND_ROOT_CREATE,
     RS_COMMAND_ROOT_ATTACH, RS_COMMAND_UI_LIFECYCLE, RS_COMMAND_NODE_NAME,
-    RS_COMMAND_BACKGROUND, RS_COMMAND_ACTIONS
+    RS_COMMAND_BACKGROUND, RS_COMMAND_ROOT_ENABLE, RS_COMMAND_ACTIONS
 };
 struct rs_draw_list {
     unsigned width, height, ops, opaque_black, transparent_black, other;
@@ -56,7 +75,13 @@ struct rs_command_hit {
     uint64_t node, detail;
     struct rs_draw_list draw;
 };
+struct rs_geometry {
+    uint64_t node, property;
+    unsigned index, kind, key, width, height;
+};
 struct rs_command_scan {
+    unsigned geometries, vector_updates, ranges, consumed;
+    struct rs_geometry geometry[12];
     unsigned count, checked, hits, stop_type, stop_sub, stop_stage, first_type, first_sub;
     unsigned stop_modifier, stop_property;
     struct rs_command_hit hit[24];
@@ -135,6 +160,47 @@ static unsigned rs_background_class(const char *color) {
     return 3;
 }
 
+// ROM DrawCmdList (RSMarshallingHelper 0x8d2680). Follow only inline
+// lists with no external objects. Never guess boundaries from pixels.
+static size_t rs_draw_list_width(const char *p, size_t length) {
+    if (length < 4)
+        return 0;
+    unsigned bytes = rs_command_word(p);
+    if (bytes == UINT32_MAX)
+        return 4;
+    if (!bytes || length < 28 || rs_command_word(p + 12) > 1 ||
+        rs_command_word(p + 16) > 1 || rs_command_word(p + 20) > 1)
+        return 0;
+    unsigned replaced = rs_command_word(p + 24);
+    if (replaced > (length - 28) / 8)
+        return 0;
+    size_t offset = 28 + (size_t)replaced * 8;
+    // Draw commands, image data and bitmap data. WriteToParcel repeats
+    // the nonempty block size and can switch to ashmem at 8192 bytes.
+    for (unsigned block = 0; block < 3; ++block) {
+        if (block) {
+            if (length - offset < 4)
+                return 0;
+            bytes = rs_command_word(p + offset);
+            offset += 4;
+            if (!bytes)
+                continue;
+        }
+        size_t padded = (bytes + 3u) & ~3u;
+        if (bytes >= 8192 || length - offset < 4 + padded ||
+            rs_command_word(p + offset) != bytes)
+            return 0;
+        offset += 4 + padded;
+    }
+    // Image, base, nine-patch, lattice, extension, drawing, surface, record.
+    if (length - offset < 32)
+        return 0;
+    for (unsigned i = 0; i < 8; ++i)
+        if (rs_command_word(p + offset + i * 4))
+            return 0;
+    return offset + 32;
+}
+
 static size_t rs_property_width(const char *property, size_t length, unsigned kind,
                                 unsigned *background, unsigned *type_out) {
     if (length < 4)
@@ -150,12 +216,22 @@ static size_t rs_property_width(const char *property, size_t length, unsigned ki
         return 0;
     size_t value_size;
     switch (type) {
-        case 1: case 2: // Bool and int use Parcel's widened slots.
+        case 1: case 2: case 19: case 38: // Bool, int, Gravity and widened short.
             if (animatable)
                 return 0;
             value_size = 4;
             break;
         case 3: value_size = 4; break; // Float.
+        case 4: value_size = 16; break; // Vector4<uint32_t>.
+        case 6: value_size = 36; break; // Matrix3<float>.
+        case 7: value_size = 16; break; // Quaternion.
+        case 13: value_size = 80; break; // RRect and four widened radii.
+        case 9: value_size = 12; break; // Vector3<float>.
+        case 14:
+            value_size = rs_draw_list_width(property + 16, length - 16);
+            if (!value_size)
+                return 0;
+            break;
         case 5: value_size = 12; break; // RSColor.
         case 8: // Vector2<float> is stored in a 16-byte slot.
         case 10: value_size = 16; break; // Vector4<float>.
@@ -170,7 +246,30 @@ static size_t rs_property_width(const char *property, size_t length, unsigned ki
     return width;
 }
 
-static size_t rs_modifier_width(const char *command, size_t length, unsigned subtype,
+// Retain only early geometry, separately from the lifecycle ring. Sizes
+// are IEEE754 words to avoid using floating-point in the supervisor.
+static void rs_geometry_read(struct rs_command_scan *s, const char *cmd, unsigned kind,
+                             unsigned key, const char *id, const char *value) {
+    if (s->geometries >= sizeof s->geometry / sizeof *s->geometry)
+        return;
+    uint64_t node;
+    memcpy(&node, cmd + 8, 8);
+    if (!node || (uint32_t)node > 16)
+        return;
+    struct rs_geometry *g = &s->geometry[s->geometries++];
+    g->node = node;
+    g->index = s->checked;
+    g->kind = kind;
+    g->key = key;
+    if (id)
+        memcpy(&g->property, id, 8);
+    else
+        g->property = 0;
+    g->width = rs_command_word(value);
+    g->height = rs_command_word(value + 4);
+}
+
+static size_t rs_modifier_width(struct rs_command_scan *s, const char *command, size_t length, unsigned subtype,
                                 unsigned *background, unsigned *modifier, unsigned *property) {
     if (length < 32)
         return 0;
@@ -180,6 +279,8 @@ static size_t rs_modifier_width(const char *command, size_t length, unsigned sub
         if (!kind || kind > UINT16_MAX || rs_command_word(command + 28) > UINT16_MAX)
             return 0;
         size_t width = rs_property_width(command + 32, length - 32, kind, background, property);
+        if (width && *property == 10)
+            rs_geometry_read(s, command, kind, rs_command_word(command + 28), command + 40, command + 56);
         return width ? 32 + width : 0;
     }
     unsigned kind = rs_command_word(command + 16);
@@ -203,6 +304,9 @@ static size_t rs_modifier_width(const char *command, size_t length, unsigned sub
         size_t width = rs_property_width(command + offset, length - offset, kind, background, property);
         if (!width)
             return 0;
+        if (*property == 10)
+            rs_geometry_read(s, command, kind, rs_command_word(command + offset - 4),
+                             command + offset + 8, command + offset + 24);
         offset += width;
     }
     return offset;
@@ -216,10 +320,14 @@ static unsigned rs_fixed_command_width(uint32_t type, uint32_t sub) {
         return base[sub];
     if (type == 1) {
         switch (sub) {
-            case 256: case 257: case 258: case 307: return 32;
+            case 256: case 257: case 258: case 260: case 295: case 307: return 32;
+            case 261: return 64; // Matrix3<float> plus property ID and update mode.
+            case 262: return 44; // Quaternion.
             case 515: case 2820: case 3840: return 16;
             case 518: case 520: case 1028: return 20;
             case 259: case 273: return 40;
+            case 277: return 108; // RRect, property ID and update mode.
+            case 275: return 76; // Vector4<RSColor>, property ID and update mode.
             // Commercial Vector2<float> uses the same 16-byte write as Vector4.
             case 272: case 274: case 276: return 44;
             case 2048: return 24;
@@ -252,6 +360,8 @@ static unsigned rs_fixed_command_width(uint32_t type, uint32_t sub) {
         if (sub < sizeof root)
             return root[sub];
     }
+    if (type == 12 && sub <= 1)
+        return sub ? 44 : 16; // FrameRateRange is a 24-byte Parcel block.
     if (type == 13 && sub == 0)
         return 20;
     if (type == 17 && sub <= 5)
@@ -261,11 +371,11 @@ static unsigned rs_fixed_command_width(uint32_t type, uint32_t sub) {
     return 0;
 }
 
-static size_t rs_null_recording_width(const char *command, size_t limit, size_t trailing) {
-    // The commercial helper writes only -1 for a null list. Non-null
-    // objects can contain optional metadata and variable arrays.
-    return limit >= 20 + trailing && rs_command_word(command + 16) == UINT32_MAX ?
-           20 + trailing : 0;
+static size_t rs_recording_width(const char *command, size_t limit, size_t trailing) {
+    if (limit < 20 + trailing)
+        return 0;
+    size_t width = rs_draw_list_width(command + 16, limit - 16 - trailing);
+    return width ? 16 + width + trailing : 0;
 }
 
 static int rs_lifecycle_action(unsigned action) {
@@ -371,7 +481,7 @@ static struct rs_command_scan rs_scan_inline_commands(const char *body, size_t s
             }
         } else if ((type == 2 && subtype == 1) || (type == 1 && (subtype == 288 || subtype == 296))) {
             action = RS_COMMAND_RECORDING;
-            width = prefixed ? length : rs_null_recording_width(command, length,
+            width = prefixed ? length : rs_recording_width(command, length,
                       type == 2 ? 4 : (subtype == 288 ? 8 : 12));
         } else if (type == 1 && subtype == 513 && length >= 20) {
             // SetDrawRegion writes -1 for null, 1 followed by four floats otherwise.
@@ -384,8 +494,11 @@ static struct rs_command_scan rs_scan_inline_commands(const char *body, size_t s
                 width = 20 + ((name_len + 4) & ~3u);
             }
         } else if (type == 1 && (subtype == 2816 || subtype == 2818)) {
-            width = rs_modifier_width(command, length, subtype, &background,
+            unsigned before = result.geometries;
+            width = rs_modifier_width(&result, command, length, subtype, &background,
                                       &result.stop_modifier, &result.stop_property);
+            if (!width || (prefixed && width != length))
+                result.geometries = before;
             if (width && background)
                 action = RS_COMMAND_BACKGROUND;
         } else if (type == 3 && subtype == 1 && length >= 28) {
@@ -399,6 +512,8 @@ static struct rs_command_scan rs_scan_inline_commands(const char *body, size_t s
         } else if (type == 5 && subtype <= 2) {
             action = subtype == 0 ? RS_COMMAND_ROOT_CREATE : RS_COMMAND_ROOT_ATTACH;
             pair = subtype != 0;
+        } else if (type == 5 && subtype == 3 && length >= 20 && rs_command_word(command + 16) <= 1) {
+            action = RS_COMMAND_ROOT_ENABLE;
         } else if (type == 17 && subtype <= 5) {
             action = RS_COMMAND_UI_LIFECYCLE;
         } else if (type == 8 && subtype == 1) {
@@ -409,13 +524,26 @@ static struct rs_command_scan rs_scan_inline_commands(const char *body, size_t s
             width = 24;
             pair = 1;
         }
+        if (width && width <= length && (!prefixed || width == length)) {
+            // UpdateSuggestedBufferSize carries width/height directly and
+            // has no property ID. Reserve UINT32_MAX to distinguish it.
+            if (type == 5 && subtype == 4)
+                rs_geometry_read(&result, command, UINT32_MAX, 0, NULL, command + 16);
+            if (type == 1 && subtype == 276) {
+                ++result.vector_updates;
+                rs_geometry_read(&result, command, 0, rs_command_word(command + 40),
+                                 command + 32, command + 24);
+            }
+            if (type == 12 && subtype == 1)
+                ++result.ranges;
+        }
         if (action != RS_COMMAND_ACTIONS && length >= 16 &&
             (width ? width <= length && (!prefixed || width == length) : action == RS_COMMAND_RECORDING)) {
             uint64_t node, detail = 0;
             memcpy(&node, command + 8, sizeof node);
             if (pair)
                 memcpy(&detail, command + 16, sizeof detail);
-            else if (action == RS_COMMAND_BUFFER_NOTIFY)
+            else if (action == RS_COMMAND_BUFFER_NOTIFY || action == RS_COMMAND_ROOT_ENABLE)
                 detail = rs_command_word(command + 16);
             else if (action == RS_COMMAND_BACKGROUND)
                 detail = background;
@@ -442,6 +570,7 @@ static struct rs_command_scan rs_scan_inline_commands(const char *body, size_t s
         result.checked++;
         offset += prefixed ? length : width;
     }
+    result.consumed = (unsigned)offset;
     if (result.checked == count) {
         result.stop_stage = result.stop_type = result.stop_sub = 0;
         result.stop_modifier = result.stop_property = 0;

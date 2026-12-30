@@ -48,8 +48,57 @@ static int fb_present_linear(uintptr_t arg, int virtual_fb) {
             return rc;
     } else if (__arch_copy_from_user(&frame, (void *)arg, sizeof frame))
         return -14;
-    if (frame.count != 1)
+    struct fl_overlay overlay = {0};
+    struct fl_dma *other = NULL;
+    size_t extent = 0;
+#ifdef FL_CORE_IMAGES
+    if (!virtual_fb && frame.count == 2) {
+        // DPU orders planes bottom to top. Identify the device plane by
+        // its live BufferHandle, not by size or presentation order.
+        struct fl_dma *a = dma_by_fd(frame.layers[0].fd), *b = dma_by_fd(frame.layers[1].fd);
+        if (!a || !b || a->koid == b->koid) return -9;
+        struct fl_plane pa, pb;
+        int ha = fl_plane_lookup(a->koid,&pa), hb = fl_plane_lookup(b->koid,&pb);
+        static unsigned seen_pairs;
+        if (++seen_pairs<=8 || !(seen_pairs & (seen_pairs-1))) {
+            char line[152];
+            int n=snprintf(line,sizeof line,"FL_DUAL_INPUT n=%u match=%d/%d stride=%u/%u size=%zu/%zu fmt=%u/%u\n",
+                           seen_pairs,ha,hb,frame.layers[0].stride,frame.layers[1].stride,
+                           a->size,b->size,frame.layers[0].format,frame.layers[1].format);
+            zx_debug_write(line,n);
+        }
+        if (!ha && !hb) return -95;
+        unsigned index = hb && (!ha || (pa.width == FB_WIDTH && pa.height == FB_HEIGHT));
+        other = index ? b : a;
+        overlay.plane = index ? pb : pa;
+        overlay.top = index;
+        const struct fl_dpu_layer *l = &frame.layers[index];
+        if (l->secure || (other->flags & 3)==1) return -13;
+        if (l->stride != overlay.plane.stride || !fl_plane_valid(&overlay.plane,other->size)) return -22;
+        if (l->format!=5 && l->format!=6 && l->format!=12 && l->format!=13) return -95;
+        overlay.swap = l->format==5 || l->format==6;
+        overlay.opaque = l->format==5 || l->format==12;
+        if (l->acquire>=0) {
+            int ready=fl_fence_acquire_ready(l->acquire);
+            if (ready<=0) return ready ? ready : -EAGAIN;
+        }
+        extent=(size_t)(overlay.plane.height-1)*l->stride+4*overlay.plane.width;
+        frame.layers[0]=frame.layers[1-index];
+        frame.count=1;
+    }
+#endif
+    if (frame.count != 1) {
+        static unsigned rejected;
+        if (++rejected <= 8) {
+            char line[164];
+            int n = snprintf(line,sizeof line,
+                "FL_FB unsupported layers=%u tunnel=%u/%u stride=%u/%u fmt=%u/%u\n",
+                frame.count,frame.tunnel_count,frame.tunnel_layer,frame.layers[0].stride,
+                frame.layers[1].stride,frame.layers[0].format,frame.layers[1].format);
+            zx_debug_write(line,n);
+        }
         return -95;
+    }
     const struct fl_dpu_layer *layer = frame.layers;
     struct fl_dma *buffer = dma_by_fd(layer->fd);
     if (!buffer)
@@ -77,7 +126,26 @@ static int fb_present_linear(uintptr_t arg, int virtual_fb) {
         if (fence < 0)
             return fence;
     }
-    int copy_rc = fb_copy_linear(buffer->vmo, layer->stride, swap, frame.index);
+    int copy_rc;
+    if (other) {
+        uintptr_t ptr;
+        zx_handle_t root=zx_vmar_root_self();
+        copy_rc=-12;
+        if (!zx_vmar_map(root,ZX_VM_PERM_READ,0,other->vmo,0,extent,&ptr)) {
+            overlay.data=(const uint8_t *)ptr;
+            copy_rc=fb_copy_planes(buffer->vmo,layer->stride,swap,frame.index,&overlay);
+            zx_vmar_unmap(root,ptr,extent);
+        }
+        static unsigned pairs;
+        if (++pairs<=12 || !(pairs & (pairs-1))) {
+            char line[112];
+            int len=snprintf(line,sizeof line,"FL_DUAL n=%u layer=%u top=%d rc=%d frame=%u\n",
+                             pairs,overlay.plane.id,overlay.top,copy_rc,frame.index);
+            zx_debug_write(line,len);
+        }
+    } else {
+        copy_rc=fb_copy_linear(buffer->vmo, layer->stride, swap, frame.index);
+    }
     // The online DKMD command is write-only. The release fence returned
     // by CREATE_FENCE completes here because scanout owns a private copy.
 #ifdef FL_CORE_IMAGES
@@ -157,8 +225,8 @@ static long fb_ioctl(unsigned long cmd, uintptr_t arg) {
         static unsigned reports;
         if (reports++ < 4) {
             char line[96];
-            snprintf(line, sizeof line, "FL_FB product %ux%u rc=%d framework=%u\n", FB_WIDTH, FB_HEIGHT, rc,
-                     rc ? 0u : (unsigned)(p.drv_feature & 7));
+            snprintf(line, sizeof line, "FL_FB product %ux%u rc=%d framework=%u hz=%u\n", FB_WIDTH, FB_HEIGHT, rc,
+                     rc ? 0u : (unsigned)(p.drv_feature & 7), rc ? 0u : p.fps[0]);
             zx_debug_write(line, strlen(line));
         }
         return rc;

@@ -105,6 +105,7 @@ static long guest_vector2(long nr, uint64_t *x, const struct file *file) {
     uint64_t args[6];
     memcpy(args, x, sizeof args);
     int current = x[3] == UINT64_MAX;
+    if (!current && (int64_t)x[3] < 0) return -EINVAL;
     if (write && (flags & 16)) {
         ws_shared_refresh((struct file *)file);
         args[3] = file->size;

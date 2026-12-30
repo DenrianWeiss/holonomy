@@ -19,10 +19,32 @@ static _Atomic unsigned rs_marker_stack_overflows, rs_marker_stack_underflows;
 
 static const char *rs_marker_classify(const char *text, unsigned *group) {
     *group = 4;
+    if (strstr(text, "RequestNextVSync")) {
+        *group = 6;
+        return "request";
+    }
+    if (strstr(text, "OnVSync") || strstr(text, "OnVsync") ||
+        strstr(text, "VSyncCallback") || strstr(text, "ReceiveVSync")) {
+        *group = 6;
+        return "callback";
+    }
     if (strstr(text, "RSSurfaceRenderNodeDrawable::OnDraw")) {
         *group = 0;
         return strstr(text, "occlusion skip") ? "occluded" :
                strstr(text, "skip") || strstr(text, "SkipDraw") ? "skip" : "surface";
+    }
+    // Separate first-frame callbacks from high-volume cache events.
+    if (strstr(text, "NotifyUIBufferAvailable")) {
+        *group = 5;
+        if (strstr(text, "NotifyUIBufferAvailable done."))
+            return "ui-notify-done";
+        if (strstr(text, "TryNotifyUIBufferAvailable: rebuild"))
+            return "ui-notify-rebuild";
+        if (strstr(text, "waitUifirst:1"))
+            return "ui-notify-wait";
+        if (strstr(text, "bufferAvailable:1"))
+            return "ui-notify-sent";
+        return "ui-notify";
     }
     if (strstr(text, "SubDraw["))
         return "subdraw";
@@ -177,10 +199,10 @@ static void rs_marker(const char *bytes, size_t len) {
     if (!emit_kind)
         return;
 
-    static _Atomic unsigned counts[5], end_counts[5];
+    static _Atomic unsigned counts[7], end_counts[7];
     unsigned n = atomic_fetch_add(bytes[0] == 'B' ? &counts[group] : &end_counts[group], 1) + 1;
     if (bytes[0] == 'B') {
-        if (n > (group && group != 4 ? 512u : 4096u) && (n & (n - 1)))
+        if (n > (group == 6 ? 32768u : group && group < 3 ? 512u : 4096u) && (n & (n - 1)))
             return;
     } else if (n > 128u && (n & (n - 1))) {
         return;
@@ -193,9 +215,9 @@ static void rs_marker(const char *bytes, size_t len) {
                       strstr(p, "BootAnimation") ? "boot" : "other";
     char msg[224];
     int size = snprintf(msg, sizeof msg,
-        "FL_RS_MARK ms=%lld tid=%u kind=%s id=%llu owner=%u app=%s n=%u phase=%c depth=%u\n",
+        "FL_RS_MARK ms=%lld tid=%u kind=%s id=%llu owner=%u app=%s n=%u phase=%c depth=%u us=%lld\n",
         (long long)(zx_clock_get_monotonic() / 1000000), tid, emit_kind, emit_id,
-        (unsigned)(emit_id >> 32), app, n, bytes[0], depth);
+        (unsigned)(emit_id >> 32), app, n, bytes[0], depth, (long long)(zx_clock_get_monotonic()/1000));
     if (size > 0 && (size_t)size < sizeof msg)
         zx_debug_write(msg, (size_t)size);
 }

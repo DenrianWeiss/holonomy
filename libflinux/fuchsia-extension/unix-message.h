@@ -29,3 +29,7 @@ static inline size_t unix_record_result(unsigned flags, size_t copied, size_t re
 static inline int socket_send_sigpipe(unsigned kind, unsigned flags) {
     return kind == 1 && !(flags & FL_UNIX_NOSIGNAL);
 }
+
+static inline int pipe_write_sigpipe(unsigned end, int write_call) {
+    return end == 2 && write_call;
+}
